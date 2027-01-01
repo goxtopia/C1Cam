@@ -577,6 +577,7 @@ class CameraManager(
             it.exposureCompensationIndex * it.exposureCompensationStep.toFloat()
         } ?: appSettings.evVal
         val capturedWdrBiasEv = if (wdrEnabled) activeWdrHighlightBiasEv else 0f
+        val capturedUserEv = appSettings.evVal
         val capturedExposureMetrics = latestExposureMetrics
         // Freeze orientation at shutter press; sensor changes during processing must not
         // alter the direction of the photo being saved.
@@ -677,7 +678,8 @@ class CameraManager(
                             CameraAlgorithmRegistry.toneParameterEstimator.estimate(
                                 metrics = capturedExposureMetrics,
                                 appliedWdrBiasEv = capturedWdrBiasEv,
-                                iso = captureMetadata.iso
+                                iso = captureMetadata.iso,
+                                userEv = capturedUserEv
                             )
                         } else {
                             ToneMappingParams.DEFAULT
@@ -1390,7 +1392,8 @@ class CameraManager(
         return CameraAlgorithmRegistry.toneParameterEstimator.estimate(
             metrics = latestExposureMetrics,
             appliedWdrBiasEv = activeWdrHighlightBiasEv,
-            iso = latestCaptureMetadata?.iso
+            iso = latestCaptureMetadata?.iso,
+            userEv = appSettings.evVal
         )
     }
 

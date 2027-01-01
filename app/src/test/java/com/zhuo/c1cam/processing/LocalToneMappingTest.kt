@@ -12,7 +12,7 @@ class LocalToneMappingTest {
         val l = LocalToneMapping.logLuma(.025f)
         val dark = LocalToneMapping.gainStops(l,l,l)
         val bright = LocalToneMapping.gainStops(l,l,LocalToneMapping.logLuma(.5f))
-        assertTrue(dark > 1.3f)
+        assertTrue("Shadows should be lifted moderately without flat HDR washout, got $dark", dark > 0.8f && dark < 1.35f)
         assertEquals(0f,bright,.001f)
     }
     @Test fun textureContrastIsPreservedWhenOnlyBaseIsCompressed() {

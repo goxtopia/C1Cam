@@ -12,24 +12,22 @@ import kotlin.math.*
 data class ToneMappingParams(
     val exposureRecoveryEv: Float = DEFAULT_EXPOSURE_RECOVERY_EV,
     val shadowLiftStops: Float = DEFAULT_SHADOW_LIFT_STOPS,
-    val whiteCeiling: Float = DEFAULT_WHITE_CEILING,
-    val shoulderKnee: Float = DEFAULT_SHOULDER_KNEE,
+    val highlightCompression: Float = DEFAULT_HIGHLIGHT_COMPRESSION,
     val ambientGuardStrength: Float = 1f,
     val detailGain: Float = 1f,
     val shadowChromaModeration: Float = DEFAULT_SHADOW_CHROMA_MODERATION
 ) {
     companion object {
-        const val DEFAULT_EXPOSURE_RECOVERY_EV = 0.65f
-        const val DEFAULT_SHADOW_LIFT_STOPS = 1.55f
-        const val DEFAULT_WHITE_CEILING = 0.965f
-        const val DEFAULT_SHOULDER_KNEE = 0.28f
-        const val DEFAULT_SHADOW_CHROMA_MODERATION = 0.08f
+        const val DEFAULT_EXPOSURE_RECOVERY_EV = 0.11f
+        const val DEFAULT_SHADOW_LIFT_STOPS = 1.15f
+        const val DEFAULT_HIGHLIGHT_COMPRESSION = 0.25f
+        const val DEFAULT_SHADOW_CHROMA_MODERATION = 0.10f
 
         val DEFAULT = ToneMappingParams()
     }
 }
 
-/** Single-frame, log-luminance base/detail mapping with photographic highlight shoulder. RAW data is never modified. */
+/** Single-frame, log-luminance base/detail mapping with restrained filmic shadows & highlights. RAW data is never modified. */
 object LocalToneMapping {
     const val HIGHLIGHT_BIAS_EV = -0.7f
     const val GUIDE_SIZE = 256
@@ -47,15 +45,13 @@ object LocalToneMapping {
     }
 
     /**
-     * Computes exposure-recovered local base gain in EV stops.
-     *
-     * Combines:
-     * 1. Photographic exposure recovery + C1-continuous rational highlight shoulder so
-     *    highlight-protected frames keep natural midtones and crisp whites (~0.965 linear)
-     *    instead of looking dark or muddy-gray.
-     * 2. Edge-aware shadow base compression guarded by ambient surround & relative-black
-     *    contrast so black text/objects on bright backgrounds are never washed out.
-     * 3. Unit detail gain (by default) so micro-contrast in the detail layer is preserved.
+     * Computes restrained local base gain in EV stops:
+     * 1. Lifts real shadow detail modestly above RAW without washing out shadow mood or
+     *    amplifying near-black sensor noise (raised black gate).
+     * 2. Mild lower-midtone recovery fades strictly to 0 before highlights and never
+     *    double-stacks on top of shadow lift.
+     * 3. Highlights (>= 0.24 linear) roll down gently into rich tonal density rather than
+     *    being brightened, preserving the user's chosen EV mood (e.g. -0.7 EV).
      */
     fun gainStops(
         pixelLog: Float,
@@ -63,33 +59,30 @@ object LocalToneMapping {
         ambientLog: Float,
         params: ToneMappingParams = ToneMappingParams.DEFAULT
     ): Float {
-        val blackGate = smooth(log2(.0006f), log2(.006f), pixelLog)
-        val materialGuard = 1f - params.ambientGuardStrength * smooth(2.5f, 4.3f, ambientLog - baseLog)
-        val darkEnvironment = 1f - smooth(log2(.12f), log2(.50f), ambientLog)
+        val blackGate = smooth(log2(.0018f), log2(.015f), pixelLog)
+        val materialGuard = 1f - params.ambientGuardStrength * smooth(2.3f, 4.1f, ambientLog - baseLog)
+        val darkEnvironment = 1f - smooth(log2(.09f), log2(.40f), ambientLog)
 
-        val shadow = params.shadowLiftStops *
-            (1f - smooth(log2(.01f), log2(.45f), baseLog)) *
+        val shadowLift = params.shadowLiftStops.coerceIn(0f, 1.8f)
+        val shadow = shadowLift *
+            (1f - smooth(log2(.022f), log2(.20f), baseLog)) *
             darkEnvironment
 
-        val baseLin = 2f.pow(baseLog)
-        val sceneWhite = 2f.pow(params.exposureRecoveryEv.coerceIn(0f, 2f))
-        val recoveredLin = baseLin * sceneWhite
-        val knee = params.shoulderKnee.coerceIn(0.10f, 0.70f)
-        val ceiling = params.whiteCeiling.coerceIn(knee + 0.05f, 0.995f)
-        val mappedLin = if (recoveredLin <= knee) {
-            recoveredLin
-        } else {
-            val u = recoveredLin - knee
-            val m = max(sceneWhite - knee, 1e-4f)
-            val h = ceiling - knee
-            val invHMax = max(0f, (1f / h) - (1f / m))
-            knee + u / (1f + u * invHMax)
-        }
-        val recoveryShoulderStops = logLuma(mappedLin) - baseLog
+        val recovery = params.exposureRecoveryEv.coerceIn(0f, 0.50f) *
+            (1f - smooth(log2(.05f), log2(.28f), baseLog))
 
-        val positiveGain = max(0f, shadow + max(0f, recoveryShoulderStops)) * materialGuard
-        val negativeGain = min(0f, recoveryShoulderStops)
-        return (positiveGain + negativeGain) * blackGate
+        // Smooth bounded combination prevents shadow + recovery from stacking into flat HDR.
+        val combinedLift = min(
+            shadowLift,
+            max(shadow, recovery) + 0.25f * min(shadow, recovery)
+        )
+        val positiveGain = combinedLift * materialGuard * blackGate
+
+        // Gentle highlight density compression keeps skies & bright snow crisp, never overbright.
+        val highlightPull = params.highlightCompression.coerceIn(0f, 0.45f) *
+            smooth(log2(.24f), log2(.95f), baseLog)
+
+        return positiveGain - highlightPull
     }
 
     /** Keep XPAN's software AE from cancelling the physical highlight-protection bias. */
@@ -244,9 +237,9 @@ object LocalToneMapping {
                 var g = linG * gain
                 var b = linB * gain
 
-                // Subtle shadow chroma moderation on heavy deep-shadow lifts prevents noisy color casts.
-                if (params.shadowChromaModeration > 0f && stops > 0.6f && baseVal < log2(0.08f)) {
-                    val liftT = smooth(0.6f, 2.0f, stops) * (1f - smooth(log2(0.01f), log2(0.08f), baseVal))
+                // Subtle shadow chroma moderation on lifted dark shadows tames color noise.
+                if (params.shadowChromaModeration > 0f && stops > 0.35f && baseVal < log2(0.08f)) {
+                    val liftT = smooth(0.35f, 1.3f, stops) * (1f - smooth(log2(0.01f), log2(0.08f), baseVal))
                     val desat = (params.shadowChromaModeration * liftT).coerceIn(0f, 0.25f)
                     val mappedLuma = .2126f * r + .7152f * g + .0722f * b
                     r += (mappedLuma - r) * desat

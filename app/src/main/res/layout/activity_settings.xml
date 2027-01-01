@@ -612,7 +612,7 @@
                                 <TextView
                                     style="@style/C1_SettingsSubtitle"
                                     android:maxWidth="250dp"
-                                    android:text="Scales WDR exposure bias (-0.2 to -1.35 EV) to scene DR" />
+                                    android:text="Scales WDR exposure bias (-0.35 to -1.35 EV) to scene DR" />
                             </LinearLayout>
 
                             <com.google.android.material.materialswitch.MaterialSwitch

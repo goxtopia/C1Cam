@@ -72,7 +72,8 @@ fun interface ToneParameterEstimator {
     fun estimate(
         metrics: SceneExposureMetrics?,
         appliedWdrBiasEv: Float,
-        iso: Int?
+        iso: Int?,
+        userEv: Float
     ): ToneMappingParams
 }
 
@@ -81,7 +82,7 @@ object AlgorithmicExposurePolicy : ExposurePolicy {
     private val BASE_TARGET_LINEAR = LocalToneMapping.linear(BASE_TARGET_DISPLAY_LUMA)
 
     const val MIN_ADAPTIVE_WDR_BIAS_EV = -1.35f
-    const val MAX_ADAPTIVE_WDR_BIAS_EV = -0.20f
+    const val MAX_ADAPTIVE_WDR_BIAS_EV = -0.35f
 
     private const val MIN_LINEAR_LUMA = 0.004f
     private const val SOFTWARE_RESPONSE = 0.38f
@@ -136,22 +137,33 @@ object AlgorithmicExposurePolicy : ExposurePolicy {
 
         val rawErrorEv = when (context.mode) {
             XpanMeteringMode.HIGHLIGHT_WEIGHTED -> {
-                // Expose to the right (ETTR): keep p98 just below highlight clipping ceiling
-                // while preventing midtones from collapsing in extreme contrast.
-                val highlightCeiling = (0.78f * 2f.pow((context.userEv * 0.5f).coerceIn(-1.2f, 0.4f)))
-                    .coerceIn(0.25f, 0.90f)
+                // Expose to the right (ETTR) with rich highlight headroom: hold p98 around
+                // 0.62 linear (~206/255) so bright skies and snow keep dense tonal texture.
+                val highlightCeiling = (0.62f * 2f.pow((context.userEv * 0.5f).coerceIn(-1.2f, 0.4f)))
+                    .coerceIn(0.22f, 0.82f)
                 val safeP98 = metrics.p98Linear.coerceAtLeast(0.02f)
                 var highlightErrorEv = log2(highlightCeiling / safeP98)
-                if (metrics.highlightClipFraction > 0.01f) {
-                    highlightErrorEv -= 0.30f * smoothstep(0.01f, 0.08f, metrics.highlightClipFraction)
+                if (metrics.highlightClipFraction > 0.008f) {
+                    highlightErrorEv -= 0.35f * smoothstep(0.008f, 0.05f, metrics.highlightClipFraction)
                 }
-                val ettrUpper = midtoneErrorEv + 0.40f
+                val ettrUpper = midtoneErrorEv + 0.30f
                 val shadowFloor = midtoneErrorEv - 2.0f
                 min(ettrUpper, highlightErrorEv).coerceAtLeast(shadowFloor)
             }
 
             XpanMeteringMode.AVERAGE,
-            XpanMeteringMode.CENTER_WEIGHTED,
+            XpanMeteringMode.CENTER_WEIGHTED -> {
+                // Guardrail: when WDR is protecting highlights in a backlit scene, do not let
+                // software AE push exposure positive into clipped windows or bright sky.
+                if (context.wdrEnabled &&
+                    (metrics.highlightClipFraction > 0.012f || metrics.p98Linear > 0.78f)
+                ) {
+                    min(midtoneErrorEv, 0f)
+                } else {
+                    midtoneErrorEv
+                }
+            }
+
             XpanMeteringMode.SPOT -> midtoneErrorEv
         }
 
@@ -184,26 +196,26 @@ object AlgorithmicExposurePolicy : ExposurePolicy {
         // Reconstruct nominal p98 luminance before the current WDR bias was applied.
         val nominalP98 = metrics.p98Linear * 2f.pow(-currentBias)
 
-        // How many stops of highlight headroom would bring nominal p98 cleanly to ~0.68 linear?
-        val headroomNeeded = if (nominalP98 > 0.68f) {
-            log2(nominalP98 / 0.68f)
+        // How many stops of highlight headroom would bring nominal p98 cleanly to ~0.55 linear?
+        val headroomNeeded = if (nominalP98 > 0.55f) {
+            log2(nominalP98 / 0.55f)
         } else {
             0f
         }
 
         val drFactor = smoothstep(3.0f, 7.5f, metrics.dynamicRangeStops)
-        val brightFactor = smoothstep(0.32f, 0.90f, nominalP98)
-        val clipNudge = if (metrics.highlightClipFraction > 0.012f) {
-            0.35f * smoothstep(0.012f, 0.06f, metrics.highlightClipFraction)
+        val brightFactor = smoothstep(0.28f, 0.85f, nominalP98)
+        val clipNudge = if (metrics.highlightClipFraction > 0.010f) {
+            0.35f * smoothstep(0.010f, 0.05f, metrics.highlightClipFraction)
         } else {
             0f
         }
 
-        // Flat/dim scenes settle near -0.20 EV (high SNR); typical daylight near -0.65..-0.75 EV;
-        // harsh backlit scenes deepen smoothly down to -1.35 EV.
+        // Flat/dim scenes settle near -0.35 EV (clean SNR); daylight near -0.75 EV;
+        // harsh backlit windows/skies deepen smoothly down to -1.35 EV.
         val targetBias = -(
-            0.20f +
-                0.42f * brightFactor * (0.45f + 0.55f * drFactor) +
+            0.35f +
+                0.38f * brightFactor * (0.45f + 0.55f * drFactor) +
                 0.55f * headroomNeeded.coerceIn(0f, 1.3f) +
                 clipNudge
             ).coerceIn(-MAX_ADAPTIVE_WDR_BIAS_EV, -MIN_ADAPTIVE_WDR_BIAS_EV)
@@ -223,12 +235,16 @@ object AlgorithmicToneParameterEstimator : ToneParameterEstimator {
     override fun estimate(
         metrics: SceneExposureMetrics?,
         appliedWdrBiasEv: Float,
-        iso: Int?
+        iso: Int?,
+        userEv: Float
     ): ToneMappingParams {
-        val recoveryEv = (-appliedWdrBiasEv).coerceIn(0f, 1.35f)
+        // Modest lower-midtone recovery only when WDR pulled hard AND user didn't dial negative EV.
+        // When user dials e.g. -0.75 EV, recovery drops to 0 so the final JPEG keeps that exact mood.
+        val extraBias = (-appliedWdrBiasEv - 0.30f).coerceAtLeast(0f)
+        val userRecoveryScale = smoothstep(-0.65f, 0.0f, userEv)
+        val recoveryEv = (extraBias * 0.28f).coerceAtMost(0.28f) * userRecoveryScale
 
-        // Reduce maximum shadow boost gently at high ISO so lifted dark areas do not turn
-        // noisy or muddy, while keeping full ~1.75-stop local lift at clean base ISO.
+        // Reduce shadow lift smoothly at high ISO (clean noise floor) and when user dials negative EV.
         val isoFactor = when {
             iso == null -> 1f
             iso <= 400 -> 1f
@@ -238,31 +254,29 @@ object AlgorithmicToneParameterEstimator : ToneParameterEstimator {
                 1f - 0.42f * t.coerceIn(0f, 1f)
             }
         }
+        val evMoodFactor = 2f.pow((userEv * 0.55f).coerceIn(-0.85f, 0.20f))
+        val shadowLift = (ToneMappingParams.DEFAULT_SHADOW_LIFT_STOPS * isoFactor * evMoodFactor)
+            .coerceIn(0.45f, 1.30f)
 
-        // Slightly modulate shadow boost with measured scene DR so flat scenes stay crisp
-        // and high-DR scenes open up smoothly.
-        val drBoost = if (metrics != null && metrics.sampledPixels > 0) {
-            val drT = ((metrics.dynamicRangeStops - 4.0f) / 4.5f).coerceIn(0f, 1f)
-            0.90f + 0.22f * drT
-        } else {
-            1f
-        }
+        // Slightly deeper highlight compression on high-DR backlit scenes keeps skies & snow rich.
+        val biasDepth = ((-appliedWdrBiasEv - 0.40f) / 0.90f).coerceIn(0f, 1f)
+        val highlightComp = (0.22f + 0.08f * biasDepth).coerceIn(0.20f, 0.32f)
 
-        val shadowLift = (ToneMappingParams.DEFAULT_SHADOW_LIFT_STOPS * isoFactor * drBoost)
-            .coerceIn(0.85f, 2.05f)
-
-        // Slightly stronger shadow chroma moderation when ISO is high to avoid colored blotches.
-        val chromaMod = if (iso != null && iso >= 1600) 0.16f else 0.08f
+        val chromaMod = if (iso != null && iso >= 1600) 0.18f else 0.10f
 
         return ToneMappingParams(
             exposureRecoveryEv = recoveryEv,
             shadowLiftStops = shadowLift,
-            whiteCeiling = ToneMappingParams.DEFAULT_WHITE_CEILING,
-            shoulderKnee = ToneMappingParams.DEFAULT_SHOULDER_KNEE,
+            highlightCompression = highlightComp,
             ambientGuardStrength = 1f,
             detailGain = 1f,
             shadowChromaModeration = chromaMod
         )
+    }
+
+    private fun smoothstep(edge0: Float, edge1: Float, value: Float): Float {
+        val t = ((value - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
     }
 }
 

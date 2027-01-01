@@ -8,7 +8,7 @@ C1Cam stays **algorithm-first, deterministic, and zero-bloat** out of the box, w
 |---|---|---|---|
 | **Spatial Metering Weights** | `MeteringWeightProvider` | `AlgorithmicMeteringWeightProvider` | Face / subject / semantic saliency detector returning per-pixel or per-cell importance weights (e.g., expose for the person in backlit portraits). |
 | **Exposure Policy (AE)** | `ExposurePolicy` | `AlgorithmicExposurePolicy` | Neural Auto-Exposure taking `SceneExposureMetrics` (64-bin histogram, `8×6` linear luminance grid, `p05/p50/p95/p98/p99`, DR stops, clip fractions) + `ExposureContext` (`iso`, `exposureTimeNs`, `userEv`) to output optimal `softwareCorrectionEv` and `wdrHighlightBiasEv`. |
-| **Tone Mapping Parameters** | `ToneParameterEstimator` | `AlgorithmicToneParameterEstimator` | Neural tone-curve / HDRNet parameter predictor estimating `ToneMappingParams` (`exposureRecoveryEv`, `shadowLiftStops`, `whiteCeiling`, `shoulderKnee`, `detailGain`, `shadowChromaModeration`) per scene & ISO. |
+| **Tone Mapping Parameters** | `ToneParameterEstimator` | `AlgorithmicToneParameterEstimator` | Neural tone-curve / HDRNet parameter predictor estimating `ToneMappingParams` (`exposureRecoveryEv`, `shadowLiftStops`, `highlightCompression`, `detailGain`, `shadowChromaModeration`) per scene, ISO & user EV. |
 | **3D Color LUT** | `Lut3D` + `StillCaptureGlPipeline` | Built-in / imported `.cube` + `ToneMapLutFactory` | Image-adaptive 3D LUT generator (e.g., 17³ or 33³ neural LUT predicted on NPU from a low-res preview frame) uploaded directly into the existing `GL_TEXTURE_3D` sampler at 60 fps. |
 
 ## Example: Plugging In a Neural Exposure Policy

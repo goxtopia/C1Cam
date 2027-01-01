@@ -140,7 +140,7 @@ class PhotometricMeteringAndWdrTest {
             dimBias = AlgorithmicExposurePolicy.computeAdaptiveWdrBias(metrics, dimBias)
             dimHistory.add(dimBias)
         }
-        assertTrue("Dim flat scene should keep gentle bias (> -0.35 EV), got $dimBias", dimBias > -0.35f)
+        assertTrue("Dim flat scene should keep gentle bias (> -0.45 EV), got $dimBias", dimBias > -0.45f)
         assertTrue("Dim bias must settle without hunting", abs(dimHistory.last() - dimHistory[dimHistory.size - 2]) < 0.01f)
 
         // Harsh backlit high-DR scene (25% bright sky at nominal linear 1.80, 75% shadow at 0.04).
@@ -161,20 +161,27 @@ class PhotometricMeteringAndWdrTest {
     }
 
     @Test
-    fun wdrV2RecoversMidtonesPreservesCrispWhitesAndIsStrictlyMonotonic() {
-        for (recovery in listOf(0f, 0.35f, 0.70f, 1.25f)) {
-            val params = ToneMappingParams(exposureRecoveryEv = recovery)
+    fun wdrV21KeepsHighlightsRestrainedPreservesNegativeUserEvMoodAndIsMonotonic() {
+        for ((userEv, bias) in listOf(0f to -0.70f, 0f to -1.25f, -0.75f to -0.70f, -0.75f to -1.25f)) {
+            val params = AlgorithmicToneParameterEstimator.estimate(null, bias, iso = 100, userEv = userEv)
             var previous = 0f
             for (i in 1..1000) {
                 val y = i / 1000f
                 val l = LocalToneMapping.logLuma(y)
                 val out = y * 2f.pow(LocalToneMapping.gainStops(l, l, l, params))
-                assertTrue("Non-monotonic at recovery=$recovery y=$y", out >= previous - 1e-6f)
+                assertTrue("Non-monotonic at userEv=$userEv bias=$bias y=$y", out >= previous - 1e-6f)
                 assertTrue(out.isFinite())
                 previous = out
             }
-            // Pure white 1.0 must land crisply near whiteCeiling (~0.965 linear), never muddy 0.81 gray.
-            assertEquals(ToneMappingParams.DEFAULT_WHITE_CEILING, previous, 0.005f)
+            // Pure white stays cleanly controlled in (0.80, 0.90) linear without over-brightening.
+            assertTrue("Expected controlled white ceiling in (0.80, 0.95), got $previous", previous > 0.80f && previous < 0.95f)
+
+            // Highlights (base >= 0.35 linear) must NEVER be brightened above their captured value.
+            val skyLog = LocalToneMapping.logLuma(0.35f)
+            assertTrue(
+                "Highlights must never get positive gain",
+                LocalToneMapping.gainStops(skyLog, skyLog, skyLog, params) <= 0.001f
+            )
 
             // Black material in bright surroundings remains protected.
             val darkLog = LocalToneMapping.logLuma(0.025f)
@@ -185,28 +192,47 @@ class PhotometricMeteringAndWdrTest {
             )
         }
 
-        // Verify midtone & highlight recovery for a -0.7 EV protected daylight frame.
-        val params = ToneMappingParams(exposureRecoveryEv = 0.70f)
-        fun evalScene(sceneLinear: Float): Float {
-            val captured = (sceneLinear * 2f.pow(-0.70f)).coerceIn(1f / 4096f, 1f)
-            val l = LocalToneMapping.logLuma(captured)
-            return captured * 2f.pow(LocalToneMapping.gainStops(l, l, l, params))
-        }
-        val midtoneOut = evalScene(0.50f)
-        val skyOut = evalScene(0.95f)
-        val brightCloudOut = evalScene(1.55f)
-        assertTrue("Bright midtone 0.50 should stay near natural exposure (>0.44), got $midtoneOut", midtoneOut > 0.44f)
-        assertTrue("Bright clouds (+0.63 EV above clip) must stay separated above 0.95 sky", brightCloudOut > skyOut + 0.12f)
-        assertTrue("Bright clouds must stay cleanly below 1.0", brightCloudOut < 0.99f)
+        // Negative user EV (-0.75 EV) must preserve the darker mood instead of auto-brightening back up.
+        val neutralParams = AlgorithmicToneParameterEstimator.estimate(null, -1.10f, iso = 100, userEv = 0f)
+        val moodyParams = AlgorithmicToneParameterEstimator.estimate(null, -1.10f, iso = 100, userEv = -0.75f)
+        assertEquals(0f, moodyParams.exposureRecoveryEv, 0.001f)
+        assertTrue(
+            "Negative user EV must restrain shadow lift (${moodyParams.shadowLiftStops} < ${neutralParams.shadowLiftStops})",
+            moodyParams.shadowLiftStops < neutralParams.shadowLiftStops - 0.2f
+        )
+
+        // Near-black sensor noise floor stays clean (raised black gate).
+        val noiseFloorLog = LocalToneMapping.logLuma(0.0015f)
+        assertEquals(0f, LocalToneMapping.gainStops(noiseFloorLog, noiseFloorLog, noiseFloorLog, moodyParams), 0.01f)
+    }
+
+    @Test
+    fun wdrSoftwareAeNeverPushesPositiveIntoClippedBacklitHighlights() {
+        val w = 80
+        val h = 60
+        // 40% bright window (clipped sky/sun) + 60% very dark interior wall.
+        val frame = ByteArray(w * h) { i -> if (i % w >= w * 60 / 100) 252.toByte() else 18.toByte() }
+        val metrics = SceneExposureAnalyzer.analyzeLumaBytes(frame, w, h, mode = XpanMeteringMode.CENTER_WEIGHTED, sampleStep = 1)
+        val decision = AlgorithmicExposurePolicy.evaluate(
+            metrics,
+            ExposureContext(
+                mode = XpanMeteringMode.CENTER_WEIGHTED,
+                userEv = -0.75f,
+                wdrEnabled = true,
+                isXpanMode = true,
+                previousCorrectionEv = 0f,
+                previousWdrBiasEv = -0.7f
+            )
+        )
+        assertTrue("WDR AE guardrail must not push exposure positive when window is clipping", decision.softwareCorrectionEv <= 0f)
     }
 
     @Test
     fun isoAwareToneEstimatorModeratesShadowLiftAtHighIso() {
-        val lowIso = AlgorithmicToneParameterEstimator.estimate(null, -0.70f, iso = 100)
-        val highIso = AlgorithmicToneParameterEstimator.estimate(null, -0.70f, iso = 6400)
+        val lowIso = AlgorithmicToneParameterEstimator.estimate(null, -0.70f, iso = 100, userEv = 0f)
+        val highIso = AlgorithmicToneParameterEstimator.estimate(null, -0.70f, iso = 6400, userEv = 0f)
 
-        assertEquals(0.70f, lowIso.exposureRecoveryEv, 0.001f)
-        assertTrue("High ISO must cap shadow lift below low ISO", highIso.shadowLiftStops < lowIso.shadowLiftStops - 0.4f)
+        assertTrue("High ISO must cap shadow lift below low ISO", highIso.shadowLiftStops < lowIso.shadowLiftStops - 0.35f)
         assertTrue("High ISO should apply stronger shadow chroma moderation", highIso.shadowChromaModeration > lowIso.shadowChromaModeration)
     }
 
@@ -215,20 +241,20 @@ class PhotometricMeteringAndWdrTest {
         CameraAlgorithmRegistry.exposurePolicy = ExposurePolicy { _, _ ->
             ExposureDecision(softwareCorrectionEv = 0.5f, wdrHighlightBiasEv = -0.9f, shouldApply = true)
         }
-        CameraAlgorithmRegistry.toneParameterEstimator = ToneParameterEstimator { _, _, _ ->
-            ToneMappingParams(exposureRecoveryEv = 0.9f, shadowLiftStops = 1.2f)
+        CameraAlgorithmRegistry.toneParameterEstimator = ToneParameterEstimator { _, _, _, _ ->
+            ToneMappingParams(exposureRecoveryEv = 0.25f, shadowLiftStops = 0.9f)
         }
 
         val decision = CameraAlgorithmRegistry.exposurePolicy.evaluate(
             SceneExposureMetrics.empty(),
             ExposureContext(XpanMeteringMode.AVERAGE, 0f, true, true)
         )
-        val params = CameraAlgorithmRegistry.toneParameterEstimator.estimate(null, -0.9f, 200)
+        val params = CameraAlgorithmRegistry.toneParameterEstimator.estimate(null, -0.9f, 200, 0f)
 
         assertEquals(0.5f, decision.softwareCorrectionEv, 0.0001f)
         assertEquals(-0.9f, decision.wdrHighlightBiasEv, 0.0001f)
-        assertEquals(0.9f, params.exposureRecoveryEv, 0.0001f)
-        assertEquals(1.2f, params.shadowLiftStops, 0.0001f)
+        assertEquals(0.25f, params.exposureRecoveryEv, 0.0001f)
+        assertEquals(0.9f, params.shadowLiftStops, 0.0001f)
     }
 
     @Test

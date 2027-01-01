@@ -66,10 +66,9 @@ internal class LocalToneMappingGl {
             if (pass > 0) bind(u.guide, 4, textures[0])
             if (pass == 2) {
                 bind(u.base, 5, textures[1])
-                G.glUniform1f(u.recoveryEv, params.exposureRecoveryEv.coerceIn(0f, 2f))
-                G.glUniform1f(u.shadowLift, params.shadowLiftStops)
-                G.glUniform1f(u.whiteCeiling, params.whiteCeiling)
-                G.glUniform1f(u.shoulderKnee, params.shoulderKnee)
+                G.glUniform1f(u.recoveryEv, params.exposureRecoveryEv.coerceIn(0f, 0.50f))
+                G.glUniform1f(u.shadowLift, params.shadowLiftStops.coerceIn(0f, 1.8f))
+                G.glUniform1f(u.highlightComp, params.highlightCompression.coerceIn(0f, 0.45f))
                 G.glUniform1f(u.ambientGuard, params.ambientGuardStrength)
                 G.glUniform1f(u.detailGain, params.detailGain)
                 G.glUniform1f(u.shadowChromaMod, params.shadowChromaModeration)
@@ -134,8 +133,7 @@ internal class LocalToneMappingGl {
                 base = G.glGetUniformLocation(p, "uBase"),
                 recoveryEv = G.glGetUniformLocation(p, "uRecoveryEv"),
                 shadowLift = G.glGetUniformLocation(p, "uShadowLift"),
-                whiteCeiling = G.glGetUniformLocation(p, "uWhiteCeiling"),
-                shoulderKnee = G.glGetUniformLocation(p, "uShoulderKnee"),
+                highlightComp = G.glGetUniformLocation(p, "uHighlightComp"),
                 ambientGuard = G.glGetUniformLocation(p, "uAmbientGuard"),
                 detailGain = G.glGetUniformLocation(p, "uDetailGain"),
                 shadowChromaMod = G.glGetUniformLocation(p, "uShadowChromaMod")
@@ -166,8 +164,7 @@ internal class LocalToneMappingGl {
         val base: Int = -1,
         val recoveryEv: Int = -1,
         val shadowLift: Int = -1,
-        val whiteCeiling: Int = -1,
-        val shoulderKnee: Int = -1,
+        val highlightComp: Int = -1,
         val ambientGuard: Int = -1,
         val detailGain: Int = -1,
         val shadowChromaMod: Int = -1
@@ -189,8 +186,7 @@ internal class LocalToneMappingGl {
             uniform vec2 uGuideSize;
             uniform float uRecoveryEv;
             uniform float uShadowLift;
-            uniform float uWhiteCeiling;
-            uniform float uShoulderKnee;
+            uniform float uHighlightComp;
             uniform float uAmbientGuard;
             uniform float uDetailGain;
             uniform float uShadowChromaMod;
@@ -271,34 +267,23 @@ internal class LocalToneMappingGl {
                 }
                 base /= weights;
 
-                float blackGate = smoothstep(log2(0.0006), log2(0.006), l);
-                float materialGuard = 1.0 - uAmbientGuard * smoothstep(2.5, 4.3, ambient - base);
-                float darkEnv = 1.0 - smoothstep(log2(0.12), log2(0.50), ambient);
-                float shadow = uShadowLift * (1.0 - smoothstep(log2(0.01), log2(0.45), base)) * darkEnv;
+                float blackGate = smoothstep(log2(0.0018), log2(0.015), l);
+                float materialGuard = 1.0 - uAmbientGuard * smoothstep(2.3, 4.1, ambient - base);
+                float darkEnv = 1.0 - smoothstep(log2(0.09), log2(0.40), ambient);
 
-                float baseLin = exp2(base);
-                float sceneWhite = exp2(clamp(uRecoveryEv, 0.0, 2.0));
-                float recoveredLin = baseLin * sceneWhite;
-                float knee = clamp(uShoulderKnee, 0.10, 0.70);
-                float ceiling = clamp(uWhiteCeiling, knee + 0.05, 0.995);
-                float mappedLin = recoveredLin;
-                if (recoveredLin > knee) {
-                    float u = recoveredLin - knee;
-                    float m = max(sceneWhite - knee, 0.0001);
-                    float h = ceiling - knee;
-                    float invHMax = max(0.0, (1.0 / h) - (1.0 / m));
-                    mappedLin = knee + u / (1.0 + u * invHMax);
-                }
-                float recShoulderStops = log2(max(mappedLin, 1.0/4096.0)) - base;
-                float positiveGain = max(0.0, shadow + max(0.0, recShoulderStops)) * materialGuard;
-                float negativeGain = min(0.0, recShoulderStops);
-                float stops = (positiveGain + negativeGain) * blackGate;
+                float shadowLift = clamp(uShadowLift, 0.0, 1.8);
+                float shadow = shadowLift * (1.0 - smoothstep(log2(0.022), log2(0.20), base)) * darkEnv;
+                float recovery = clamp(uRecoveryEv, 0.0, 0.50) * (1.0 - smoothstep(log2(0.05), log2(0.28), base));
+                float combinedLift = min(shadowLift, max(shadow, recovery) + 0.25 * min(shadow, recovery));
+                float positiveGain = combinedLift * materialGuard * blackGate;
+                float highlightPull = clamp(uHighlightComp, 0.0, 0.45) * smoothstep(log2(0.24), log2(0.95), base);
+                float stops = positiveGain - highlightPull;
 
                 float detail = (l - base) * uDetailGain;
                 c *= exp2(base + stops + detail - l);
 
-                if (uShadowChromaMod > 0.0 && stops > 0.6 && base < log2(0.08)) {
-                    float liftT = smoothstep(0.6, 2.0, stops) * (1.0 - smoothstep(log2(0.01), log2(0.08), base));
+                if (uShadowChromaMod > 0.0 && stops > 0.35 && base < log2(0.08)) {
+                    float liftT = smoothstep(0.35, 1.3, stops) * (1.0 - smoothstep(log2(0.01), log2(0.08), base));
                     float desat = clamp(uShadowChromaMod * liftT, 0.0, 0.25);
                     float mappedLuma = dot(c, vec3(0.2126, 0.7152, 0.0722));
                     c = mix(c, vec3(mappedLuma), desat);
