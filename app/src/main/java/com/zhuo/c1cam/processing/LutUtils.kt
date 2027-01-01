@@ -169,18 +169,28 @@ object LutUtils {
     }
 
     fun applyLut(bitmap: Bitmap, lut: Lut3D, destBitmap: Bitmap? = null): Bitmap {
-        val source = if (bitmap.config == Bitmap.Config.ARGB_8888) bitmap else bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        val copiedSource = bitmap.config != Bitmap.Config.ARGB_8888
+        val source = if (copiedSource) bitmap.copy(Bitmap.Config.ARGB_8888, false) else bitmap
 
-        if (!glDisabled) {
-            try {
-                return glRenderer.applyLut(source, lut, destBitmap)
-            } catch (e: Exception) {
-                glDisabled = true
-                Log.w(TAG, "OpenGL ES LUT failed, fallback to CPU", e)
+        return try {
+            if (!glDisabled) {
+                try {
+                    return glRenderer.applyLut(source, lut, destBitmap)
+                } catch (e: Exception) {
+                    glDisabled = true
+                    Log.w(TAG, "OpenGL ES LUT failed, fallback to CPU", e)
+                }
+            }
+            applyLutCpu(source, lut, destBitmap)
+        } finally {
+            if (copiedSource && !source.isRecycled) {
+                source.recycle()
             }
         }
+    }
 
-        return applyLutCpu(source, lut, destBitmap)
+    fun release() {
+        glRenderer.release()
     }
 
     private fun applyLutCpu(bitmap: Bitmap, lut: Lut3D, destBitmap: Bitmap?): Bitmap {
@@ -589,6 +599,36 @@ object LutUtils {
             }
         }
 
+        @Synchronized
+        fun release() {
+            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                try {
+                    EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+                    if (program != 0) GLES30.glDeleteProgram(program)
+                    releaseInputTexture()
+                    releaseOutputTexture()
+                    if (lutTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(lutTexId), 0)
+                    if (fboId != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(fboId), 0)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error releasing LUT GL resources", e)
+                } finally {
+                    releaseCurrent()
+                    if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                    if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
+                    EGL14.eglTerminate(eglDisplay)
+                }
+            }
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+            eglContext = EGL14.EGL_NO_CONTEXT
+            eglSurface = EGL14.EGL_NO_SURFACE
+            program = 0
+            lutTexId = 0
+            fboId = 0
+            boundLut = null
+            cachedReadBuffer = null
+            cachedReadBufferCapacity = 0
+        }
+
         companion object {
             private val QUAD_VERTICES = floatArrayOf(
                 -1f, -1f, 0f, 0f,
@@ -610,7 +650,7 @@ object LutUtils {
 
             private const val FRAGMENT_SHADER = """
                 #version 300 es
-                precision mediump float;
+                precision highp float;
                 precision highp sampler3D;
                 in vec2 vTexCoord;
                 uniform sampler2D uInputTex;

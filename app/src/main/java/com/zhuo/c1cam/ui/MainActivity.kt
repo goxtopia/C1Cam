@@ -59,6 +59,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var focusModeButton: Button
     private lateinit var aeLockButton: Button
     private lateinit var afLockButton: Button
+    private lateinit var evLabel: TextView
     private lateinit var evSlider: Slider
     private lateinit var captureButton: com.google.android.material.floatingactionbutton.FloatingActionButton
     private lateinit var settingsButton: com.google.android.material.button.MaterialButton
@@ -150,6 +151,7 @@ class MainActivity : AppCompatActivity() {
         focusModeButton = findViewById(R.id.focus_mode_button)
         aeLockButton = findViewById(R.id.ae_lock_button)
         afLockButton = findViewById(R.id.af_lock_button)
+        evLabel = findViewById(R.id.ev_label)
         evSlider = findViewById(R.id.ev_slider)
         captureButton = findViewById(R.id.capture_button)
         settingsButton = findViewById(R.id.settings_button)
@@ -222,6 +224,15 @@ class MainActivity : AppCompatActivity() {
                     append(telemetry.iso ?: "—")
                     append("  ·  SS ")
                     append(formatShutterSpeed(telemetry.exposureTimeNs))
+                    if (telemetry.dynamicRangeStops > 0.1f) {
+                        append(String.format(java.util.Locale.US, "  ·  DR %.1f", telemetry.dynamicRangeStops))
+                    }
+                    if (appSettings.isWdrMode && telemetry.wdrHighlightBiasEv < -0.05f) {
+                        append(String.format(java.util.Locale.US, "  ·  WDR %+.1f", telemetry.wdrHighlightBiasEv))
+                    }
+                    if (telemetry.highlightClipFraction >= 0.02f) {
+                        append("  ·  CLIP")
+                    }
                 }
             },
             onAfLockStateChanged = {
@@ -242,15 +253,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Restore UI values
-        focusSlider.value = appSettings.focusVal
+        // Restore UI values (snap EV/focus cleanly to slider bounds/stepSize to prevent Material Slider exceptions)
+        focusSlider.value = appSettings.focusVal.coerceIn(0f, 1f)
         updateFocusModeUi()
         updateLockButtonsUi()
         updatePreviewDisplayUi()
         updateEditModeButtonUi()
         applyPreviewDisplayMode(shouldSave = false)
-        evSlider.value = appSettings.evVal
-        xpanEvSlider.value = appSettings.evVal
+        val snappedEv = snapEvToSlider(appSettings.evVal)
+        appSettings.evVal = snappedEv
+        evSlider.value = snappedEv
+        xpanEvSlider.value = snappedEv
+        updateEvLabels(snappedEv)
         xpanFocalSlider.value = appSettings.focalLength.coerceIn(24, 50).toFloat()
         updateXpanFocalValue()
         updateXpanMeteringButtonUi()
@@ -337,18 +351,22 @@ class MainActivity : AppCompatActivity() {
 
         evSlider.addOnChangeListener { _, value, fromUser ->
             if (fromUser) {
-                performEvTickIfNeeded(slider = evSlider, value = value)
-                appSettings.evVal = value
-                xpanEvSlider.value = value
-                cameraManager.setExposureCompensation(value)
+                val snapped = snapEvToSlider(value)
+                performEvTickIfNeeded(slider = evSlider, value = snapped)
+                appSettings.evVal = snapped
+                xpanEvSlider.value = snapped
+                updateEvLabels(snapped)
+                cameraManager.setExposureCompensation(snapped)
             }
         }
         xpanEvSlider.addOnChangeListener { _, value, fromUser ->
             if (fromUser) {
-                performEvTickIfNeeded(slider = xpanEvSlider, value = value)
-                appSettings.evVal = value
-                evSlider.value = value
-                cameraManager.setExposureCompensation(value)
+                val snapped = snapEvToSlider(value)
+                performEvTickIfNeeded(slider = xpanEvSlider, value = snapped)
+                appSettings.evVal = snapped
+                evSlider.value = snapped
+                updateEvLabels(snapped)
+                cameraManager.setExposureCompensation(snapped)
             }
         }
         xpanFocalSlider.addOnChangeListener { _, value, fromUser ->
@@ -472,9 +490,12 @@ class MainActivity : AppCompatActivity() {
         }
         rebuildPipelineLut()
 
-        focusSlider.value = appSettings.focusVal
-        evSlider.value = appSettings.evVal
-        xpanEvSlider.value = appSettings.evVal
+        focusSlider.value = appSettings.focusVal.coerceIn(0f, 1f)
+        val snappedEv = snapEvToSlider(appSettings.evVal)
+        appSettings.evVal = snappedEv
+        evSlider.value = snappedEv
+        xpanEvSlider.value = snappedEv
+        updateEvLabels(snappedEv)
         xpanFocalSlider.value = appSettings.focalLength.coerceIn(24, 50).toFloat()
         updateXpanFocalValue()
         updateXpanMeteringButtonUi()
@@ -486,10 +507,7 @@ class MainActivity : AppCompatActivity() {
         applyPreviewDisplayMode(shouldSave = false)
         applyXpanModeUi()
 
-        cameraManager.updateCameraSettings()
-        cameraManager.applyFocusMode()
-        cameraManager.setExposureCompensation(appSettings.evVal)
-        cameraManager.updatePreviewAnalysisMode()
+        cameraManager.rebindIfNeeded()
         updateCropFrameGuideUi()
         appSettings.save(overlay.getNormalizedPoints())
     }
@@ -784,9 +802,26 @@ class MainActivity : AppCompatActivity() {
                 XpanMeteringMode.AVERAGE -> R.drawable.ic_metering_average
                 XpanMeteringMode.CENTER_WEIGHTED -> R.drawable.ic_metering_center
                 XpanMeteringMode.SPOT -> R.drawable.ic_metering_spot
+                XpanMeteringMode.HIGHLIGHT_WEIGHTED -> R.drawable.ic_metering_highlight
             }
         )
         xpanMeteringButton.contentDescription = appSettings.xpanMeteringMode.displayName
+    }
+
+    private fun snapEvToSlider(value: Float): Float {
+        return (value.coerceIn(-3f, 3f) * 4f).roundToInt() / 4f
+    }
+
+    private fun updateEvLabels(evValue: Float) {
+        val label = if (kotlin.math.abs(evValue) < 0.01f) {
+            "EV"
+        } else if (kotlin.math.abs(evValue * 2f - (evValue * 2f).roundToInt()) < 0.01f) {
+            String.format(java.util.Locale.US, "%+.1f", evValue)
+        } else {
+            String.format(java.util.Locale.US, "%+.2f", evValue)
+        }
+        evLabel.text = label
+        xpanEvLabel.text = label
     }
 
     private fun dp(value: Int): Int {
@@ -794,7 +829,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun performEvTickIfNeeded(slider: Slider, value: Float) {
-        val step = value.roundToInt()
+        val step = (value * 2f).roundToInt()
         if (lastEvHapticStep == step) return
         slider.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
         lastEvHapticStep = step
@@ -901,6 +936,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        xpanDashboard.onHostResume()
         AppInactivityController.onActivityResumed(
             this,
             appSettings.inactivityTimeoutMinutes
@@ -908,6 +944,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        xpanDashboard.onHostPause()
         AppInactivityController.onActivityPaused(this)
         super.onPause()
     }

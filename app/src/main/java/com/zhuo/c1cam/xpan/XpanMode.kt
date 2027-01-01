@@ -166,7 +166,12 @@ object XpanFramePositionModel {
 data class XpanTelemetry(
     val histogram: FloatArray = FloatArray(64),
     val iso: Int? = null,
-    val exposureTimeNs: Long? = null
+    val exposureTimeNs: Long? = null,
+    val highlightClipFraction: Float = 0f,
+    val shadowCrushFraction: Float = 0f,
+    val dynamicRangeStops: Float = 0f,
+    val appliedEvBias: Float = 0f,
+    val wdrHighlightBiasEv: Float = 0f
 )
 
 data class XpanInfoColumnLayout(

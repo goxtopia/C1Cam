@@ -45,12 +45,17 @@ class XpanDashboardView @JvmOverloads constructor(
     private val backgroundPaint = Paint()
 
     private var isActive = false
+    private var isHostResumed = true
+    private var isSensorRegistered = false
     private var rawRollDegrees = 0f
     private var latestSensorRollDegrees = 0f
     private var pitchDegrees = 0f
     private var deviceRotationDegrees = 0f
     private var displayRotation = Surface.ROTATION_0
     private var histogram = FloatArray(64)
+    private var highlightClipFraction = 0f
+    private var shadowCrushFraction = 0f
+    private var dynamicRangeStops = 0f
     private var instrumentTheme = XpanInstrumentTheme.GREEN
     private var uiLayout = XpanUiLayout.SCHEME_1
     private var frameRatioLabel = "65:24"
@@ -58,16 +63,25 @@ class XpanDashboardView @JvmOverloads constructor(
     fun setActive(active: Boolean) {
         if (isActive == active) return
         isActive = active
-        if (active && isAttachedToWindow) {
-            registerLevelSensor()
-        } else {
-            sensorManager.unregisterListener(this)
-        }
+        updateSensorRegistration()
         visibility = if (active) VISIBLE else GONE
+    }
+
+    fun onHostResume() {
+        isHostResumed = true
+        updateSensorRegistration()
+    }
+
+    fun onHostPause() {
+        isHostResumed = false
+        updateSensorRegistration()
     }
 
     fun updateTelemetry(telemetry: XpanTelemetry) {
         histogram = telemetry.histogram.copyOf()
+        highlightClipFraction = telemetry.highlightClipFraction
+        shadowCrushFraction = telemetry.shadowCrushFraction
+        dynamicRangeStops = telemetry.dynamicRangeStops
         postInvalidateOnAnimation()
     }
 
@@ -103,18 +117,33 @@ class XpanDashboardView @JvmOverloads constructor(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (isActive) registerLevelSensor()
+        updateSensorRegistration()
     }
 
     override fun onDetachedFromWindow() {
-        sensorManager.unregisterListener(this)
+        unregisterLevelSensor()
         super.onDetachedFromWindow()
     }
 
-    private fun registerLevelSensor() {
-        levelSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+    private fun updateSensorRegistration() {
+        if (isActive && isHostResumed && isAttachedToWindow) {
+            registerLevelSensor()
+        } else {
+            unregisterLevelSensor()
         }
+    }
+
+    private fun registerLevelSensor() {
+        if (isSensorRegistered) return
+        levelSensor?.let {
+            isSensorRegistered = sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+    }
+
+    private fun unregisterLevelSensor() {
+        if (!isSensorRegistered) return
+        sensorManager.unregisterListener(this)
+        isSensorRegistered = false
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -529,6 +558,24 @@ class XpanDashboardView @JvmOverloads constructor(
         textPaint.letterSpacing = 0.16f
         canvas.drawText("LUMA", screen.left + dp(9f), screen.top + dp(15f), textPaint)
 
+        // Show measured dynamic range (in EV stops) or highlight-clip indicator on the oscilloscope header.
+        if (dynamicRangeStops > 0.1f || highlightClipFraction >= 0.015f) {
+            textPaint.textAlign = Paint.Align.RIGHT
+            textPaint.textSize = sp(6.2f)
+            textPaint.letterSpacing = 0.06f
+            val statusLabel = if (highlightClipFraction >= 0.015f) {
+                "CLIP"
+            } else {
+                String.format(Locale.US, "DR %.1f", dynamicRangeStops)
+            }
+            textPaint.color = if (highlightClipFraction >= 0.015f) {
+                Color.rgb(210, 48, 36)
+            } else {
+                instrumentTheme.inkWithAlpha(200)
+            }
+            canvas.drawText(statusLabel, screen.right - dp(9f), screen.top + dp(14.5f), textPaint)
+        }
+
         val graph = RectF(
             screen.left + dp(9f),
             screen.top + dp(23f),
@@ -580,6 +627,16 @@ class XpanDashboardView @JvmOverloads constructor(
         linePaint.color = instrumentTheme.ink
         linePaint.strokeWidth = dp(1.55f)
         canvas.drawPath(histogramTracePath, linePaint)
+
+        // Highlight clip & shadow crush edge markers on the oscilloscope frame.
+        if (highlightClipFraction >= 0.015f) {
+            fillPaint.color = Color.argb(220, 215, 48, 36)
+            canvas.drawRect(graph.right - dp(2.4f), graph.top, graph.right, graph.bottom, fillPaint)
+        }
+        if (shadowCrushFraction >= 0.05f) {
+            fillPaint.color = instrumentTheme.inkWithAlpha(185)
+            canvas.drawRect(graph.left, graph.top, graph.left + dp(2f), graph.bottom, fillPaint)
+        }
 
         val cornerLength = dp(7f)
         linePaint.color = instrumentTheme.inkWithAlpha(190)

@@ -9,7 +9,8 @@ enum class XpanMeteringMode(
 ) {
     CENTER_WEIGHTED("center_weighted", "Center-weighted metering"),
     AVERAGE("average", "Average metering"),
-    SPOT("spot", "Spot metering");
+    SPOT("spot", "Spot metering"),
+    HIGHLIGHT_WEIGHTED("highlight_weighted", "Highlight-weighted (ETTR)");
 
     fun next(): XpanMeteringMode {
         val modes = entries
@@ -62,6 +63,10 @@ object XpanMeteringRegionModel {
 
             XpanMeteringMode.SPOT -> listOf(
                 NormalizedMeteringRegion(0.425f, 0.425f, 0.575f, 0.575f, 1000)
+            )
+
+            XpanMeteringMode.HIGHLIGHT_WEIGHTED -> listOf(
+                NormalizedMeteringRegion(0f, 0f, 1f, 1f, 1000)
             )
         }.take(maxRegionCount)
     }
@@ -125,7 +130,18 @@ object XpanSoftwareMeteringModel {
                     0f
                 }
             }
+            XpanMeteringMode.HIGHLIGHT_WEIGHTED -> {
+                // Full-frame soft center bias for baseline midtone awareness while p98 guards highlights.
+                val xDistance = abs(normalizedX - 0.5f) * 2f
+                val yDistance = abs(normalizedY - 0.5f) * 2f
+                val distance = max(xDistance, yDistance).coerceIn(0f, 1f)
+                1f + 1.5f * (1f - distance) * (1f - distance)
+            }
         }
+    }
+
+    fun normalizeFullRangeLuma(value: Int): Float {
+        return value.coerceIn(0, 255) / 255f
     }
 
     fun normalizeVideoLuma(value: Int): Float {

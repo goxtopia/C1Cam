@@ -36,6 +36,7 @@ class AppSettings(private val context: Context) {
     var isCropModeOff = false
     // Keep the preference key: existing WDR users now receive local base/detail mapping.
     var isWdrMode = false
+    var isAdaptiveWdrMeteringEnabled = true
     var focalLength: Int = 24
     var noCropAspectRatio: Float = 0f
     var previewDisplayMode: PreviewDisplayMode = PreviewDisplayMode.CAMERA
@@ -86,6 +87,7 @@ class AppSettings(private val context: Context) {
         )
         isCropModeOff = prefs.getBoolean(KEY_CROP_MODE_OFF, false)
         isWdrMode = prefs.getBoolean(KEY_WDR_MODE, false)
+        isAdaptiveWdrMeteringEnabled = prefs.getBoolean(KEY_ADAPTIVE_WDR_METERING, true)
         focalLength = prefs.getInt(KEY_FOCAL_LENGTH, 24)
         noCropAspectRatio = prefs.getFloat(KEY_NO_CROP_ASPECT_RATIO, 0f)
         previewDisplayMode = PreviewDisplayMode.fromStorageValue(
@@ -152,6 +154,7 @@ class AppSettings(private val context: Context) {
         editor.putInt(KEY_HIGH_ISO_BINNING_THRESHOLD, highIsoPixelBinningThreshold)
         editor.putBoolean(KEY_CROP_MODE_OFF, isCropModeOff)
         editor.putBoolean(KEY_WDR_MODE, isWdrMode)
+        editor.putBoolean(KEY_ADAPTIVE_WDR_METERING, isAdaptiveWdrMeteringEnabled)
         editor.putInt(KEY_FOCAL_LENGTH, focalLength)
         editor.putFloat(KEY_NO_CROP_ASPECT_RATIO, noCropAspectRatio)
         editor.putString(KEY_PREVIEW_DISPLAY_MODE, previewDisplayMode.storageValue)
@@ -199,6 +202,7 @@ class AppSettings(private val context: Context) {
         private const val KEY_HIGH_ISO_BINNING_THRESHOLD = "high_iso_binning_threshold"
         private const val KEY_CROP_MODE_OFF = "crop_mode_off"
         private const val KEY_WDR_MODE = "wdr_mode"
+        private const val KEY_ADAPTIVE_WDR_METERING = "adaptive_wdr_metering"
         private const val KEY_FOCAL_LENGTH = "focal_length"
         private const val KEY_NO_CROP_ASPECT_RATIO = "no_crop_aspect_ratio"
         private const val KEY_PREVIEW_DISPLAY_MODE = "preview_display_mode"

@@ -104,6 +104,7 @@ class OverlayView @JvmOverloads constructor(
 
     // 4 points in view coordinates
     private val points = mutableListOf<PointF>()
+    private var pendingNormalizedPoints: List<PointF>? = null
     private var isInitialized = false
     private var selectedPointIndex = -1
     private val touchRadius = 50f
@@ -146,7 +147,14 @@ class OverlayView @JvmOverloads constructor(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && h > 0) {
-            if (points.isEmpty()) {
+            val pending = pendingNormalizedPoints
+            if (pending != null && pending.size == 4) {
+                pendingNormalizedPoints = null
+                points.clear()
+                points.addAll(pending.map { PointF(it.x * w, it.y * h) })
+                isInitialized = true
+                invalidate()
+            } else if (points.isEmpty()) {
                 val margin = 100f
                 points.add(PointF(margin, margin))
                 points.add(PointF(w.toFloat() - margin, margin))
@@ -387,14 +395,25 @@ class OverlayView @JvmOverloads constructor(
 
     fun setNormalizedPoints(normalizedPoints: List<PointF>) {
         if (normalizedPoints.size != 4) return
-
-        // Store them to apply when size is ready
-        post {
-            if (width > 0 && height > 0) {
-                points.clear()
-                points.addAll(normalizedPoints.map { PointF(it.x * width, it.y * height) })
-                isInitialized = true
-                invalidate()
+        val copy = normalizedPoints.map { PointF(it.x, it.y) }
+        if (width > 0 && height > 0) {
+            pendingNormalizedPoints = null
+            points.clear()
+            points.addAll(copy.map { PointF(it.x * width, it.y * height) })
+            isInitialized = true
+            invalidate()
+        } else {
+            // Preserve calibration even if view is currently hidden or not yet measured.
+            pendingNormalizedPoints = copy
+            post {
+                val pending = pendingNormalizedPoints
+                if (pending != null && width > 0 && height > 0) {
+                    pendingNormalizedPoints = null
+                    points.clear()
+                    points.addAll(pending.map { PointF(it.x * width, it.y * height) })
+                    isInitialized = true
+                    invalidate()
+                }
             }
         }
     }

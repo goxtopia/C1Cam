@@ -11,7 +11,13 @@ import javax.microedition.khronos.opengles.GL10
 
 /** Sends YUV directly to a display surface, with no Bitmap allocation or GPU readback. */
 class LivePreviewGlView(context: Context) : GLSurfaceView(context), GLSurfaceView.Renderer {
-    private data class Frame(val image: ImageProxy, val geometry: StillCaptureGeometry, val lut: Lut3D?, val wdrEnabled: Boolean)
+    private data class Frame(
+        val image: ImageProxy,
+        val geometry: StillCaptureGeometry,
+        val lut: Lut3D?,
+        val wdrEnabled: Boolean,
+        val toneMappingParams: ToneMappingParams
+    )
     private val pending = AtomicReference<Frame?>()
     private var renderer = CaptureGlRenderer(ownsEglContext = false)
     private var surfaceWidth = 0
@@ -38,19 +44,35 @@ class LivePreviewGlView(context: Context) : GLSurfaceView(context), GLSurfaceVie
         if (!active) pending.getAndSet(null)?.image?.close()
     }
 
+    fun releaseGl() {
+        setActive(false)
+        queueEvent {
+            renderer.release()
+            lastGeometry = null
+        }
+    }
+
     /** Takes ownership even when hidden; every submitted image is eventually closed. */
-    fun submit(image: ImageProxy, geometry: StillCaptureGeometry, lut: Lut3D?, wdrEnabled: Boolean = false) {
+    fun submit(
+        image: ImageProxy,
+        geometry: StillCaptureGeometry,
+        lut: Lut3D?,
+        wdrEnabled: Boolean = false,
+        toneMappingParams: ToneMappingParams = ToneMappingParams.DEFAULT
+    ) {
         if (!acceptingFrames) {
             image.close()
             return
         }
-        pending.getAndSet(Frame(image, geometry, lut, wdrEnabled))?.image?.close()
+        pending.getAndSet(Frame(image, geometry, lut, wdrEnabled, toneMappingParams))?.image?.close()
         // A hide/detach may race with submission from the analyzer.
         if (!acceptingFrames) pending.getAndSet(null)?.image?.close()
         else requestRender()
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        // Release any previous GL resources if the EGL context was preserved across surface recreation.
+        renderer.release()
         renderer = CaptureGlRenderer(ownsEglContext = false)
         lastGeometry = null
     }
@@ -72,8 +94,17 @@ class LivePreviewGlView(context: Context) : GLSurfaceView(context), GLSurfaceVie
             if (surfaceWidth <= 0 || surfaceHeight <= 0) return
             val before = renderer.renderedFrames
             val started = System.nanoTime()
-            renderer.process(0, frame.image, frame.geometry, frame.lut, ChromaDenoiseMode.OFF,
-                null, PreviewRenderTarget(surfaceWidth, surfaceHeight), frame.wdrEnabled)
+            renderer.process(
+                0,
+                frame.image,
+                frame.geometry,
+                frame.lut,
+                ChromaDenoiseMode.OFF,
+                null,
+                PreviewRenderTarget(surfaceWidth, surfaceHeight),
+                frame.wdrEnabled,
+                frame.toneMappingParams
+            )
             if (renderer.renderedFrames > before) {
                 lastGeometry = frame.geometry
                 totalRenderNanos += System.nanoTime() - started
@@ -90,7 +121,7 @@ class LivePreviewGlView(context: Context) : GLSurfaceView(context), GLSurfaceVie
     }
 
     override fun onDetachedFromWindow() {
-        setActive(false)
+        releaseGl()
         super.onDetachedFromWindow()
     }
 }

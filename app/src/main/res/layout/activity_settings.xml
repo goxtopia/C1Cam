@@ -97,7 +97,10 @@
 
                         <LinearLayout
                             style="@style/C1_SettingsSwitchRow"
-                            android:minHeight="88dp">
+                            android:layout_height="wrap_content"
+                            android:minHeight="88dp"
+                            android:paddingTop="12dp"
+                            android:paddingBottom="12dp">
 
                             <LinearLayout
                                 android:layout_width="0dp"
@@ -585,6 +588,65 @@
                             <com.google.android.material.materialswitch.MaterialSwitch
                                 android:id="@+id/wdr_switch"
                                 style="@style/C1_SettingsSwitch" />
+                        </LinearLayout>
+
+                        <View style="@style/C1_SettingsDivider" />
+
+                        <LinearLayout
+                            style="@style/C1_SettingsSwitchRow"
+                            android:layout_height="wrap_content"
+                            android:minHeight="84dp"
+                            android:paddingTop="12dp"
+                            android:paddingBottom="12dp">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:orientation="vertical">
+
+                                <TextView
+                                    style="@style/C1_SettingsTitle"
+                                    android:text="Adaptive highlight protection" />
+
+                                <TextView
+                                    style="@style/C1_SettingsSubtitle"
+                                    android:maxWidth="250dp"
+                                    android:text="Scales WDR exposure bias (-0.2 to -1.35 EV) to scene DR" />
+                            </LinearLayout>
+
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/adaptive_wdr_switch"
+                                style="@style/C1_SettingsSwitch" />
+                        </LinearLayout>
+
+                        <View style="@style/C1_SettingsDivider" />
+
+                        <LinearLayout
+                            android:id="@+id/metering_mode_row"
+                            style="@style/C1_SettingsRow">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:orientation="vertical">
+
+                                <TextView
+                                    style="@style/C1_SettingsTitle"
+                                    android:text="Metering mode" />
+
+                                <TextView
+                                    style="@style/C1_SettingsSubtitle"
+                                    android:text="Includes Highlight-weighted (ETTR) protection" />
+                            </LinearLayout>
+
+                            <TextView
+                                android:id="@+id/metering_mode_value"
+                                style="@style/C1_SettingsValue"
+                                tools:text="Highlight ETTR" />
+
+                            <ImageView style="@style/C1_SettingsChevron" />
                         </LinearLayout>
 
                         <View style="@style/C1_SettingsDivider" />

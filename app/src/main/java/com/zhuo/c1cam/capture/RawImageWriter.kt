@@ -44,7 +44,7 @@ internal class RawImageWriter(private val context: Context) {
             ?: return false
         try {
             DngCreator(characteristics, result).use { creator ->
-                val rotation = (image.imageInfo.rotationDegrees + savedImageRotationDegrees) % 360
+                val rotation = ((image.imageInfo.rotationDegrees + savedImageRotationDegrees) % 360 + 360) % 360
                 creator.setOrientation(when (rotation) {
                     90 -> ExifInterface.ORIENTATION_ROTATE_90
                     180 -> ExifInterface.ORIENTATION_ROTATE_180

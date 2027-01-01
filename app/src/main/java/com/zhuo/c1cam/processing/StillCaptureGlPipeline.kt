@@ -26,9 +26,21 @@ import kotlin.math.roundToInt
 object StillCaptureGlPipeline {
     private val renderer = CaptureGlRenderer()
 
-    fun process(captureId: Long, image: ImageProxy, geometry: StillCaptureGeometry,
-        lut: Lut3D?, configuredDenoiseMode: ChromaDenoiseMode, iso: Int?, wdrEnabled: Boolean = false): Bitmap? =
-        renderer.process(captureId, image, geometry, lut, configuredDenoiseMode, iso, wdrEnabled = wdrEnabled)
+    fun process(
+        captureId: Long,
+        image: ImageProxy,
+        geometry: StillCaptureGeometry,
+        lut: Lut3D?,
+        configuredDenoiseMode: ChromaDenoiseMode,
+        iso: Int?,
+        wdrEnabled: Boolean = false,
+        toneMappingParams: ToneMappingParams = ToneMappingParams.DEFAULT
+    ): Bitmap? =
+        renderer.process(
+            captureId, image, geometry, lut, configuredDenoiseMode, iso,
+            wdrEnabled = wdrEnabled,
+            toneMappingParams = toneMappingParams
+        )
 
     fun release() = renderer.release()
 }
@@ -113,7 +125,8 @@ internal class CaptureGlRenderer(private val ownsEglContext: Boolean = true) {
         configuredDenoiseMode: ChromaDenoiseMode,
         iso: Int?,
         displayTarget: PreviewRenderTarget? = null,
-        wdrEnabled: Boolean = false
+        wdrEnabled: Boolean = false,
+        toneMappingParams: ToneMappingParams = ToneMappingParams.DEFAULT
     ): Bitmap? {
         val isJpeg = image.format == ImageFormat.JPEG
         if (!isJpeg && image.planes.size < 3) {
@@ -169,8 +182,13 @@ internal class CaptureGlRenderer(private val ownsEglContext: Boolean = true) {
 
             // LTM precedes the existing chroma filter and LUT. The final pass samples this
             // RGB texture exactly like decoded JPEG; crop/orientation remain unchanged.
-            val mappedTexture = if (wdrEnabled) localToneMapping.render(rawWidth, rawHeight, isJpeg,
-                if (isJpeg) intArrayOf(rgbTextureId, rgbTextureId, rgbTextureId) else planeTextureIds) else 0
+            val mappedTexture = if (wdrEnabled) localToneMapping.render(
+                rawWidth,
+                rawHeight,
+                isJpeg,
+                if (isJpeg) intArrayOf(rgbTextureId, rgbTextureId, rgbTextureId) else planeTextureIds,
+                toneMappingParams
+            ) else 0
             val rgbInput = isJpeg || wdrEnabled
             val inputRgbTexture = if (wdrEnabled) mappedTexture else rgbTextureId
             val targetSetupStartedNanos = SystemClock.elapsedRealtimeNanos()
@@ -321,13 +339,17 @@ internal class CaptureGlRenderer(private val ownsEglContext: Boolean = true) {
         GLES30.glViewport((target.width - width) / 2, (target.height - height) / 2, width, height)
     }
 
-    /** The same display context retains texture bindings, uniforms and vertex pointers. */
+    /** Re-binds vertex attributes safely so resize redraws never depend on prior GL state. */
     fun redrawDisplay(geometry: StillCaptureGeometry, target: PreviewRenderTarget) {
         if (program == 0 || target.width <= 0 || target.height <= 0) return
         prepareDisplayTarget(geometry, target)
         GLES30.glUseProgram(program)
+        quadBuffer.position(0)
         GLES30.glEnableVertexAttribArray(positionLocation)
+        GLES30.glVertexAttribPointer(positionLocation, 2, GLES30.GL_FLOAT, false, 4 * 4, quadBuffer)
+        quadBuffer.position(2)
         GLES30.glEnableVertexAttribArray(outputCoordLocation)
+        GLES30.glVertexAttribPointer(outputCoordLocation, 2, GLES30.GL_FLOAT, false, 4 * 4, quadBuffer)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glDisableVertexAttribArray(positionLocation)
         GLES30.glDisableVertexAttribArray(outputCoordLocation)
@@ -925,24 +947,25 @@ internal class CaptureGlRenderer(private val ownsEglContext: Boolean = true) {
         uniform float uLutSize;
         out vec4 fragColor;
 
+        vec3 sampleYuv(vec2 coord) {
+            if (uRgbInput == 0) {
+                return vec3(
+                    texture(uY, coord).r,
+                    texture(uU, coord).r,
+                    texture(uV, coord).r
+                );
+            }
+            vec3 rgb = texture(uY, coord).rgb;
+            float y = dot(rgb, vec3(0.299, 0.587, 0.114));
+            float u = (rgb.b - y) / 1.772 + 0.5;
+            float v = (rgb.r - y) / 1.402 + 0.5;
+            return vec3(y, u, v);
+        }
+
         vec4 sampleY(vec2 coord) {
             vec4 pixel = texture(uY, coord);
             if (uRgbInput == 0) return pixel;
             return vec4(dot(pixel.rgb, vec3(0.299, 0.587, 0.114)));
-        }
-
-        vec4 sampleU(vec2 coord) {
-            if (uRgbInput == 0) return texture(uU, coord);
-            vec3 rgb = texture(uY, coord).rgb;
-            float y = dot(rgb, vec3(0.299, 0.587, 0.114));
-            return vec4((rgb.b - y) / 1.772 + 0.5);
-        }
-
-        vec4 sampleV(vec2 coord) {
-            if (uRgbInput == 0) return texture(uV, coord);
-            vec3 rgb = texture(uY, coord).rgb;
-            float y = dot(rgb, vec3(0.299, 0.587, 0.114));
-            return vec4((rgb.r - y) / 1.402 + 0.5);
         }
 
         vec3 yuvToRgb(float y, float u, float v) {
@@ -959,10 +982,9 @@ internal class CaptureGlRenderer(private val ownsEglContext: Boolean = true) {
             );
         }
 
-        float lumaGuide(vec2 coord) {
-            float center = sampleY(coord).r;
+        float lumaGuide(vec2 coord, float centerY) {
             if (uFilteredLumaGuideEnabled == 0) {
-                return center;
+                return centerY;
             }
 
             vec2 texel = 1.0 / uLumaSize;
@@ -977,17 +999,17 @@ internal class CaptureGlRenderer(private val ownsEglContext: Boolean = true) {
 
             const float guideSigma = 0.075;
             float denominator = 2.0 * guideSigma * guideSigma;
-            float differenceLeft = left - center;
-            float differenceRight = right - center;
-            float differenceUp = up - center;
-            float differenceDown = down - center;
+            float differenceLeft = left - centerY;
+            float differenceRight = right - centerY;
+            float differenceUp = up - centerY;
+            float differenceDown = down - centerY;
             float weightLeft = exp(-(differenceLeft * differenceLeft) / denominator);
             float weightRight = exp(-(differenceRight * differenceRight) / denominator);
             float weightUp = exp(-(differenceUp * differenceUp) / denominator);
             float weightDown = exp(-(differenceDown * differenceDown) / denominator);
             float weightSum = 1.0 + weightLeft + weightRight + weightUp + weightDown;
             float robustMean = (
-                center +
+                centerY +
                 left * weightLeft +
                 right * weightRight +
                 up * weightUp +
@@ -999,8 +1021,8 @@ internal class CaptureGlRenderer(private val ownsEglContext: Boolean = true) {
                 abs(up - down)
             );
             float edgeRetention = smoothstep(0.035, 0.13, directionalGradient);
-            float denoisedGuide = mix(center, robustMean, 0.88);
-            return mix(denoisedGuide, center, edgeRetention);
+            float denoisedGuide = mix(centerY, robustMean, 0.88);
+            return mix(denoisedGuide, centerY, edgeRetention);
         }
 
         void main() {
@@ -1009,78 +1031,87 @@ internal class CaptureGlRenderer(private val ownsEglContext: Boolean = true) {
             vec3 projected = uOutputToRaw * vec3(outputCoord, 1.0);
             vec2 rawCoord = clamp(projected.xy / projected.z, vec2(0.0), vec2(1.0));
 
-            float centerY = sampleY(rawCoord).r;
-            float centerU = sampleU(rawCoord).r;
-            float centerV = sampleV(rawCoord).r;
-            float centerGuideY = lumaGuide(rawCoord);
-            float finalU = centerU;
-            float finalV = centerV;
+            vec3 rgb;
+            if (uRgbInput == 1 && uDenoiseEnabled == 0) {
+                // Fast direct RGB path: avoids 4x redundant reads and lossy RGB->YUV->RGB roundtrip.
+                rgb = texture(uY, rawCoord).rgb;
+            } else {
+                vec3 centerYuv = sampleYuv(rawCoord);
+                float centerY = centerYuv.x;
+                float centerU = centerYuv.y;
+                float centerV = centerYuv.z;
+                float finalU = centerU;
+                float finalV = centerV;
 
-            if (uDenoiseEnabled == 1) {
-                vec2 texelSize = 1.0 / uChromaSize;
-                float sumU = 0.0;
-                float sumV = 0.0;
-                float sumWeight = 0.0;
+                if (uDenoiseEnabled == 1) {
+                    float centerGuideY = lumaGuide(rawCoord, centerY);
+                    vec2 texelSize = 1.0 / uChromaSize;
+                    float sumU = 0.0;
+                    float sumV = 0.0;
+                    float sumWeight = 0.0;
 
-                for (int offsetY = -3; offsetY <= 3; offsetY++) {
-                    for (int offsetX = -3; offsetX <= 3; offsetX++) {
-                        if (abs(offsetX) > uRadius || abs(offsetY) > uRadius) {
-                            continue;
-                        }
-                        vec2 offset = vec2(float(offsetX), float(offsetY)) * texelSize;
-                        vec2 neighborCoord = clamp(
-                            rawCoord + offset,
-                            vec2(0.0),
-                            vec2(1.0)
-                        );
-                        float neighborGuideY = lumaGuide(neighborCoord);
-                        float neighborU = sampleU(neighborCoord).r;
-                        float neighborV = sampleV(neighborCoord).r;
-                        float distanceSquared = float(
-                            offsetX * offsetX + offsetY * offsetY
-                        );
-                        float rangeDifference = abs(neighborGuideY - centerGuideY);
-                        vec2 chromaDifference = vec2(
-                            neighborU - centerU,
-                            neighborV - centerV
-                        );
-                        float spatialWeight = exp(
-                            -distanceSquared /
-                            (2.0 * uSigmaSpatial * uSigmaSpatial)
-                        );
-                        float rangeWeight = exp(
-                            -(rangeDifference * rangeDifference) /
-                            (2.0 * uSigmaRange * uSigmaRange)
-                        );
-                        float chromaWeight = 1.0;
-                        if (uChromaGuidanceEnabled == 1) {
-                            chromaWeight = exp(
-                                -dot(chromaDifference, chromaDifference) /
-                                (2.0 * uSigmaChroma * uSigmaChroma)
+                    for (int offsetY = -3; offsetY <= 3; offsetY++) {
+                        for (int offsetX = -3; offsetX <= 3; offsetX++) {
+                            if (abs(offsetX) > uRadius || abs(offsetY) > uRadius) {
+                                continue;
+                            }
+                            vec2 offset = vec2(float(offsetX), float(offsetY)) * texelSize;
+                            vec2 neighborCoord = clamp(
+                                rawCoord + offset,
+                                vec2(0.0),
+                                vec2(1.0)
                             );
+                            vec3 neighborYuv = sampleYuv(neighborCoord);
+                            float neighborGuideY = lumaGuide(neighborCoord, neighborYuv.x);
+                            float neighborU = neighborYuv.y;
+                            float neighborV = neighborYuv.z;
+                            float distanceSquared = float(
+                                offsetX * offsetX + offsetY * offsetY
+                            );
+                            float rangeDifference = abs(neighborGuideY - centerGuideY);
+                            vec2 chromaDifference = vec2(
+                                neighborU - centerU,
+                                neighborV - centerV
+                            );
+                            float spatialWeight = exp(
+                                -distanceSquared /
+                                (2.0 * uSigmaSpatial * uSigmaSpatial)
+                            );
+                            float rangeWeight = exp(
+                                -(rangeDifference * rangeDifference) /
+                                (2.0 * uSigmaRange * uSigmaRange)
+                            );
+                            float chromaWeight = 1.0;
+                            if (uChromaGuidanceEnabled == 1) {
+                                chromaWeight = exp(
+                                    -dot(chromaDifference, chromaDifference) /
+                                    (2.0 * uSigmaChroma * uSigmaChroma)
+                                );
+                            }
+                            float weight = spatialWeight * rangeWeight * chromaWeight;
+                            sumU += neighborU * weight;
+                            sumV += neighborV * weight;
+                            sumWeight += weight;
                         }
-                        float weight = spatialWeight * rangeWeight * chromaWeight;
-                        sumU += neighborU * weight;
-                        sumV += neighborV * weight;
-                        sumWeight += weight;
+                    }
+
+                    finalU = mix(centerU, sumU / sumWeight, uFilterStrength);
+                    finalV = mix(centerV, sumV / sumWeight, uFilterStrength);
+                    if (centerY < uDarkThreshold) {
+                        float luminanceRetention = centerY / uDarkThreshold;
+                        float chromaRetention = mix(
+                            1.0,
+                            luminanceRetention,
+                            uFilterStrength
+                        );
+                        finalU = mix(0.5, finalU, chromaRetention);
+                        finalV = mix(0.5, finalV, chromaRetention);
                     }
                 }
 
-                finalU = mix(centerU, sumU / sumWeight, uFilterStrength);
-                finalV = mix(centerV, sumV / sumWeight, uFilterStrength);
-                if (centerY < uDarkThreshold) {
-                    float luminanceRetention = centerY / uDarkThreshold;
-                    float chromaRetention = mix(
-                        1.0,
-                        luminanceRetention,
-                        uFilterStrength
-                    );
-                    finalU = mix(0.5, finalU, chromaRetention);
-                    finalV = mix(0.5, finalV, chromaRetention);
-                }
+                rgb = yuvToRgb(centerY, finalU, finalV);
             }
 
-            vec3 rgb = yuvToRgb(centerY, finalU, finalV);
             if (uHasLut == 1) {
                 float edge = 1.0 / uLutSize;
                 vec3 lutCoord = clamp(rgb, 0.0, 1.0) * (1.0 - edge) + 0.5 * edge;

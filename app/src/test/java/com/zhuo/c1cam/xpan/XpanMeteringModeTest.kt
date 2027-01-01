@@ -14,10 +14,11 @@ class XpanMeteringModeTest {
     }
 
     @Test
-    fun modeCyclesThroughAllThreePatterns() {
+    fun modeCyclesThroughAllFourPatterns() {
         assertEquals(XpanMeteringMode.AVERAGE, XpanMeteringMode.CENTER_WEIGHTED.next())
         assertEquals(XpanMeteringMode.SPOT, XpanMeteringMode.AVERAGE.next())
-        assertEquals(XpanMeteringMode.CENTER_WEIGHTED, XpanMeteringMode.SPOT.next())
+        assertEquals(XpanMeteringMode.HIGHLIGHT_WEIGHTED, XpanMeteringMode.SPOT.next())
+        assertEquals(XpanMeteringMode.CENTER_WEIGHTED, XpanMeteringMode.HIGHLIGHT_WEIGHTED.next())
     }
 
     @Test
@@ -120,5 +121,21 @@ class XpanMeteringModeTest {
         assertEquals(0f, XpanSoftwareMeteringModel.sampleWeight(
             XpanMeteringMode.SPOT, 0.2f, 0.5f
         ))
+    }
+
+    @Test
+    fun highlightWeightedModeUsesWholeSensorAndFullRangeNormalization() {
+        val region = XpanMeteringRegionModel.regionsFor(
+            XpanMeteringMode.HIGHLIGHT_WEIGHTED,
+            maxRegionCount = 1
+        ).single()
+        assertEquals(0f, region.left)
+        assertEquals(0f, region.top)
+        assertEquals(1f, region.right)
+        assertEquals(1f, region.bottom)
+
+        assertTrue(XpanSoftwareMeteringModel.normalizeFullRangeLuma(8) > 0f)
+        assertTrue(XpanSoftwareMeteringModel.normalizeFullRangeLuma(248) < 1f)
+        assertEquals(1f, XpanSoftwareMeteringModel.normalizeFullRangeLuma(255), 0.0001f)
     }
 }

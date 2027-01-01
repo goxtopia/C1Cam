@@ -1,6 +1,7 @@
 package com.zhuo.c1cam.camera
 
 import com.zhuo.c1cam.settings.PreviewDisplayMode
+import com.zhuo.c1cam.xpan.XpanMeteringMode
 import com.zhuo.c1cam.xpan.XpanMode
 
 data class PreviewAnalysisPolicy(
@@ -21,7 +22,8 @@ data class PreviewAnalysisPolicy(
         fun forMode(
             mode: PreviewDisplayMode,
             isXpanMode: Boolean = false,
-            wdrEnabled: Boolean = false
+            wdrEnabled: Boolean = false,
+            meteringMode: XpanMeteringMode = XpanMeteringMode.CENTER_WEIGHTED
         ): PreviewAnalysisPolicy {
             if (isXpanMode) {
                 return PreviewAnalysisPolicy(
@@ -32,12 +34,26 @@ data class PreviewAnalysisPolicy(
                 )
             }
             return when (mode) {
-                PreviewDisplayMode.CAMERA -> PreviewAnalysisPolicy(
-                    useHighestAvailableResolution = false,
-                    analysisWidth = CAMERA_ANALYSIS_WIDTH,
-                    analysisHeight = CAMERA_ANALYSIS_HEIGHT,
-                    processEveryNthFrame = if (wdrEnabled) 1 else 0
-                )
+                PreviewDisplayMode.CAMERA -> when {
+                    wdrEnabled -> PreviewAnalysisPolicy(
+                        useHighestAvailableResolution = false,
+                        analysisWidth = CAMERA_ANALYSIS_WIDTH,
+                        analysisHeight = CAMERA_ANALYSIS_HEIGHT,
+                        processEveryNthFrame = 1
+                    )
+                    meteringMode == XpanMeteringMode.HIGHLIGHT_WEIGHTED -> PreviewAnalysisPolicy(
+                        useHighestAvailableResolution = false,
+                        analysisWidth = XpanMode.ANALYSIS_WIDTH,
+                        analysisHeight = XpanMode.ANALYSIS_HEIGHT,
+                        processEveryNthFrame = 2
+                    )
+                    else -> PreviewAnalysisPolicy(
+                        useHighestAvailableResolution = false,
+                        analysisWidth = CAMERA_ANALYSIS_WIDTH,
+                        analysisHeight = CAMERA_ANALYSIS_HEIGHT,
+                        processEveryNthFrame = 0
+                    )
+                }
                 PreviewDisplayMode.RECTIFIED -> PreviewAnalysisPolicy(
                     useHighestAvailableResolution = false,
                     analysisWidth = CAMERA_ANALYSIS_WIDTH,

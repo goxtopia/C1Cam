@@ -74,7 +74,8 @@ class ImageProcessor(private val context: Context) {
         jpegQuality: Int,
         captureMetadata: CaptureMetadata,
         savedImageRotationDegrees: Int,
-        wdrEnabled: Boolean = false
+        wdrEnabled: Boolean = false,
+        toneMappingParams: ToneMappingParams = ToneMappingParams.DEFAULT
     ): ProcessedCapture {
         val processingStartedNanos = SystemClock.elapsedRealtimeNanos()
         val rotationDegrees = imageProxy.imageInfo.rotationDegrees
@@ -100,7 +101,8 @@ class ImageProcessor(private val context: Context) {
                 lut = currentLut,
                 configuredDenoiseMode = chromaDenoiseMode,
                 iso = captureMetadata.iso,
-                wdrEnabled = wdrEnabled
+                wdrEnabled = wdrEnabled,
+                toneMappingParams = toneMappingParams
             ) ?: run {
                 processingPath = "cpu_fallback"
                 processStillCaptureLegacy(
@@ -118,7 +120,8 @@ class ImageProcessor(private val context: Context) {
                     captureMetadata = captureMetadata,
                     rotationDegrees = rotationDegrees,
                     savedImageRotationDegrees = savedImageRotationDegrees,
-                    wdrEnabled = wdrEnabled
+                    wdrEnabled = wdrEnabled,
+                    toneMappingParams = toneMappingParams
                 )
             }
         } catch (error: Exception) {
@@ -139,7 +142,8 @@ class ImageProcessor(private val context: Context) {
                 captureMetadata = captureMetadata,
                 rotationDegrees = rotationDegrees,
                 savedImageRotationDegrees = savedImageRotationDegrees,
-                wdrEnabled = wdrEnabled
+                wdrEnabled = wdrEnabled,
+                toneMappingParams = toneMappingParams
             )
         } finally {
             imageProxy.close()
@@ -225,11 +229,15 @@ class ImageProcessor(private val context: Context) {
         captureMetadata: CaptureMetadata,
         rotationDegrees: Int,
         savedImageRotationDegrees: Int,
-        wdrEnabled: Boolean = false
+        wdrEnabled: Boolean = false,
+        toneMappingParams: ToneMappingParams = ToneMappingParams.DEFAULT
     ): Bitmap {
         val startedNanos = SystemClock.elapsedRealtimeNanos()
+        val resolvedDenoiseMode = chromaDenoiseMode.resolveForIso(captureMetadata.iso)
+        var denoiseAlreadyApplied = false
         val bitmap = try {
-            if (!wdrEnabled && chromaDenoiseMode != ChromaDenoiseMode.OFF && imageProxy.format == ImageFormat.YUV_420_888) {
+            if (!wdrEnabled && resolvedDenoiseMode != ChromaDenoiseMode.OFF && imageProxy.format == ImageFormat.YUV_420_888) {
+                denoiseAlreadyApplied = true
                 ChromaNoiseReduction.process(
                     image = imageProxy,
                     configuredMode = chromaDenoiseMode,
@@ -239,48 +247,62 @@ class ImageProcessor(private val context: Context) {
                 imageProxy.toBitmap()
             }
         } catch (error: Exception) {
+            denoiseAlreadyApplied = false
             Log.e("ImageProcessor", "Legacy image conversion failed", error)
             imageProxy.toBitmap()
         }
 
-        val mappedBitmap = if (wdrEnabled) {
+        val mappedBitmap = if (wdrEnabled || (!denoiseAlreadyApplied && resolvedDenoiseMode != ChromaDenoiseMode.OFF)) {
             val mutable = if (bitmap.isMutable) bitmap else bitmap.copy(Bitmap.Config.ARGB_8888, true).also { bitmap.recycle() }
-            LocalToneMapping.apply(mutable)
-            LocalToneMapping.denoiseChroma(mutable, chromaDenoiseMode.resolveForIso(captureMetadata.iso))
+            if (wdrEnabled) LocalToneMapping.apply(mutable, toneMappingParams)
+            if (!denoiseAlreadyApplied && resolvedDenoiseMode != ChromaDenoiseMode.OFF) {
+                LocalToneMapping.denoiseChroma(mutable, resolvedDenoiseMode)
+            }
             mutable
         } else bitmap
         val uprightBitmap = if (rotationDegrees != 0) {
             val m = Matrix()
             m.postRotate(rotationDegrees.toFloat())
-            Bitmap.createBitmap(mappedBitmap, 0, 0, mappedBitmap.width, mappedBitmap.height, m, true)
+            Bitmap.createBitmap(mappedBitmap, 0, 0, mappedBitmap.width, mappedBitmap.height, m, true).also {
+                if (it !== mappedBitmap) mappedBitmap.recycle()
+            }
         } else {
             mappedBitmap
         }
 
         val finalBitmap = if (isCropModeOff) {
-            val croppedBitmap = cropForNoCropMode(uprightBitmap, focalLength, noCropAspectRatio)
-            currentLut?.let {
-                LutUtils.applyLut(croppedBitmap, it)
+            val croppedBitmap = cropForNoCropMode(uprightBitmap, focalLength, noCropAspectRatio).also {
+                if (it !== uprightBitmap) uprightBitmap.recycle()
+            }
+            currentLut?.let { lut ->
+                LutUtils.applyLut(croppedBitmap, lut).also {
+                    if (it !== croppedBitmap) croppedBitmap.recycle()
+                }
             } ?: croppedBitmap
         } else {
             // Map points
             val mappedPoints = mapPointsToImage(normalizedViewPoints, uprightBitmap.width, uprightBitmap.height, viewW, viewH)
 
-            // Rectify (Full resolution for capture - creating new bitmaps is acceptable here for quality/simplicity)
-            val rectifiedBitmap = RectificationUtils.rectifyBitmap(uprightBitmap, mappedPoints, targetAspectRatio, maxDimension = 0)
+            // Rectify (Full resolution for capture)
+            val rectifiedBitmap = RectificationUtils.rectifyBitmap(uprightBitmap, mappedPoints, targetAspectRatio, maxDimension = 0).also {
+                if (it !== uprightBitmap) uprightBitmap.recycle()
+            }
 
             // Apply LUT if active
-            currentLut?.let {
-                LutUtils.applyLut(rectifiedBitmap, it)
+            currentLut?.let { lut ->
+                LutUtils.applyLut(rectifiedBitmap, lut).also {
+                    if (it !== rectifiedBitmap) rectifiedBitmap.recycle()
+                }
             } ?: rectifiedBitmap
         }
 
-        return rotateBitmap(finalBitmap, savedImageRotationDegrees).also {
+        return rotateBitmap(finalBitmap, savedImageRotationDegrees).also { rotated ->
+            if (rotated !== finalBitmap) finalBitmap.recycle()
             Log.i(
                 CAPTURE_PERF_TAG,
                 "capture=$captureId stage=cpu_fallback_complete " +
                     "durationMs=${elapsedMillis(startedNanos)} " +
-                    "output=${it.width}x${it.height}"
+                    "output=${rotated.width}x${rotated.height}"
             )
         }
     }
@@ -305,6 +327,7 @@ class ImageProcessor(private val context: Context) {
 
     fun shutdown() {
         StillCaptureGlPipeline.release()
+        LutUtils.release()
     }
 
     fun processForPreview(
@@ -317,13 +340,14 @@ class ImageProcessor(private val context: Context) {
         isCropModeOff: Boolean,
         focalLength: Int,
         noCropAspectRatio: Float,
-        wdrEnabled: Boolean = false
+        wdrEnabled: Boolean = false,
+        toneMappingParams: ToneMappingParams = ToneMappingParams.DEFAULT
     ): Bitmap {
         val rotationDegrees = imageProxy.imageInfo.rotationDegrees
         // This allocation is hard to avoid without custom YUV converter
         val decoded = imageProxy.toBitmap()
         val bitmap = if (wdrEnabled && !decoded.isMutable) decoded.copy(Bitmap.Config.ARGB_8888, true).also { decoded.recycle() } else decoded
-        if (wdrEnabled) LocalToneMapping.apply(bitmap)
+        if (wdrEnabled) LocalToneMapping.apply(bitmap, toneMappingParams)
 
         // 1. Rotate to upright
         val w = bitmap.width
@@ -346,6 +370,7 @@ class ImageProcessor(private val context: Context) {
 
         val canvasUpright = Canvas(uprightBmp)
         canvasUpright.drawBitmap(bitmap, matrix, paint)
+        if (!bitmap.isRecycled) bitmap.recycle()
 
         // Intermediate bitmap that holds the image before final output (LUT or copy)
         val intermediateBitmap: Bitmap

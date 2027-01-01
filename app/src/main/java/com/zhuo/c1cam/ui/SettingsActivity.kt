@@ -11,6 +11,7 @@ import com.zhuo.c1cam.processing.ToneMapPreset
 import com.zhuo.c1cam.settings.AppSettings
 import com.zhuo.c1cam.settings.InactivityTimeout
 import com.zhuo.c1cam.xpan.XpanInstrumentTheme
+import com.zhuo.c1cam.xpan.XpanMeteringMode
 import com.zhuo.c1cam.xpan.XpanMode
 import com.zhuo.c1cam.xpan.XpanUiLayout
 import android.net.Uri
@@ -57,6 +58,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var inactivityTimeoutValue: TextView
     private lateinit var xpanUiLayoutValue: TextView
     private lateinit var xpanInstrumentThemeValue: TextView
+    private lateinit var meteringModeValue: TextView
 
     private var selectionMode: SelectionMode? = null
     private var visibleChoices: List<Choice> = emptyList()
@@ -100,6 +102,7 @@ class SettingsActivity : AppCompatActivity() {
         inactivityTimeoutValue = findViewById(R.id.inactivity_timeout_value)
         xpanUiLayoutValue = findViewById(R.id.xpan_ui_layout_value)
         xpanInstrumentThemeValue = findViewById(R.id.xpan_instrument_theme_value)
+        meteringModeValue = findViewById(R.id.metering_mode_value)
 
         findViewById<View>(R.id.settings_back).setOnClickListener {
             performButtonHaptic(it)
@@ -147,6 +150,9 @@ class SettingsActivity : AppCompatActivity() {
         }
         findViewById<View>(R.id.xpan_ui_layout_row).setOnClickListener {
             openSelectionPage(SelectionMode.XPAN_UI_LAYOUT)
+        }
+        findViewById<View>(R.id.metering_mode_row).setOnClickListener {
+            openSelectionPage(SelectionMode.METERING_MODE)
         }
         findViewById<View>(R.id.import_lut_row).setOnClickListener {
             importLutLauncher.launch(arrayOf("text/plain", "application/octet-stream"))
@@ -200,6 +206,9 @@ class SettingsActivity : AppCompatActivity() {
         bindSwitch(R.id.wdr_switch, appSettings.isWdrMode) {
             appSettings.isWdrMode = it
         }
+        bindSwitch(R.id.adaptive_wdr_switch, appSettings.isAdaptiveWdrMeteringEnabled) {
+            appSettings.isAdaptiveWdrMeteringEnabled = it
+        }
         bindSwitch(R.id.tap_focus_switch, appSettings.isTapToFocusEnabled) {
             appSettings.isTapToFocusEnabled = it
         }
@@ -238,6 +247,7 @@ class SettingsActivity : AppCompatActivity() {
             SelectionMode.INACTIVITY_TIMEOUT -> inactivityTimeoutChoices()
             SelectionMode.XPAN_UI_LAYOUT -> xpanUiLayoutChoices()
             SelectionMode.XPAN_INSTRUMENT_THEME -> xpanInstrumentThemeChoices()
+            SelectionMode.METERING_MODE -> meteringModeChoices()
         }
 
         selectionTitle.text = when (mode) {
@@ -254,6 +264,7 @@ class SettingsActivity : AppCompatActivity() {
             SelectionMode.INACTIVITY_TIMEOUT -> "Auto-exit timeout"
             SelectionMode.XPAN_UI_LAYOUT -> "XPAN UI layout"
             SelectionMode.XPAN_INSTRUMENT_THEME -> "XPAN instrument screen"
+            SelectionMode.METERING_MODE -> "Metering mode"
         }
         selectionHint.text = when (mode) {
             SelectionMode.TARGET_RATIO -> "Choose the corrected output shape."
@@ -273,6 +284,8 @@ class SettingsActivity : AppCompatActivity() {
                 "Choose between the compact instrument grid and the full-width viewfinder."
             SelectionMode.XPAN_INSTRUMENT_THEME ->
                 "Applies one shared screen color to the histogram and processing LCD."
+            SelectionMode.METERING_MODE ->
+                "Highlight-weighted (ETTR) actively protects bright highlights in both Normal and XPAN modes."
         }
 
         selectionList.adapter = ArrayAdapter(
@@ -360,6 +373,10 @@ class SettingsActivity : AppCompatActivity() {
 
             SelectionMode.XPAN_UI_LAYOUT -> {
                 appSettings.xpanUiLayout = choice.xpanUiLayout ?: return
+            }
+
+            SelectionMode.METERING_MODE -> {
+                appSettings.xpanMeteringMode = choice.meteringMode ?: return
             }
 
             null -> return
@@ -628,6 +645,31 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    private fun meteringModeChoices(): List<Choice> {
+        return listOf(
+            Choice(
+                label = "Center-weighted · Balances center subject and scene",
+                meteringMode = XpanMeteringMode.CENTER_WEIGHTED,
+                selected = appSettings.xpanMeteringMode == XpanMeteringMode.CENTER_WEIGHTED
+            ),
+            Choice(
+                label = "Average · Uniform full-frame exposure",
+                meteringMode = XpanMeteringMode.AVERAGE,
+                selected = appSettings.xpanMeteringMode == XpanMeteringMode.AVERAGE
+            ),
+            Choice(
+                label = "Spot · Tight center target",
+                meteringMode = XpanMeteringMode.SPOT,
+                selected = appSettings.xpanMeteringMode == XpanMeteringMode.SPOT
+            ),
+            Choice(
+                label = "Highlight-weighted (ETTR) · Protects skies & bright highlights",
+                meteringMode = XpanMeteringMode.HIGHLIGHT_WEIGHTED,
+                selected = appSettings.xpanMeteringMode == XpanMeteringMode.HIGHLIGHT_WEIGHTED
+            )
+        )
+    }
+
     private fun updateSummaries() {
         targetRatioValue.text = targetRatioLabel(activeTargetAspectRatio())
         focalLengthValue.text = "${appSettings.focalLength} mm"
@@ -644,6 +686,12 @@ class SettingsActivity : AppCompatActivity() {
         )
         xpanUiLayoutValue.text = appSettings.xpanUiLayout.displayName
         xpanInstrumentThemeValue.text = appSettings.xpanInstrumentTheme.displayName
+        meteringModeValue.text = when (appSettings.xpanMeteringMode) {
+            XpanMeteringMode.CENTER_WEIGHTED -> "Center"
+            XpanMeteringMode.AVERAGE -> "Average"
+            XpanMeteringMode.SPOT -> "Spot"
+            XpanMeteringMode.HIGHLIGHT_WEIGHTED -> "Highlight ETTR"
+        }
     }
 
     private fun targetRatioLabel(value: Float): String {
@@ -832,7 +880,8 @@ class SettingsActivity : AppCompatActivity() {
         PIXEL_BINNING_THRESHOLD,
         INACTIVITY_TIMEOUT,
         XPAN_UI_LAYOUT,
-        XPAN_INSTRUMENT_THEME
+        XPAN_INSTRUMENT_THEME,
+        METERING_MODE
     }
 
     private data class Choice(
@@ -846,6 +895,7 @@ class SettingsActivity : AppCompatActivity() {
         val pixelBinningMode: PixelBinningMode? = null,
         val xpanUiLayout: XpanUiLayout? = null,
         val xpanInstrumentTheme: XpanInstrumentTheme? = null,
+        val meteringMode: XpanMeteringMode? = null,
         val selected: Boolean = false
     )
 

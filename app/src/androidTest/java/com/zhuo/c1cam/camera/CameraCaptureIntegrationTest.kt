@@ -43,6 +43,7 @@ class CameraCaptureIntegrationTest {
         val oldPreview = settings.previewDisplayMode
         val oldXpan = settings.isXpanMode
         val oldWdr = settings.isWdrMode
+        val oldAdaptiveWdr = settings.isAdaptiveWdrMeteringEnabled
         val oldEv = settings.evVal
         val created = mutableSetOf<android.net.Uri>()
         fun ownPhotos(): Map<android.net.Uri, String> {
@@ -67,6 +68,7 @@ class CameraCaptureIntegrationTest {
             for (wdr in listOf(false,true)) {
             for ((mode, xpan, format) in configurations) {
                 settings.isWdrMode = wdr
+                settings.isAdaptiveWdrMeteringEnabled = false
                 settings.evVal = 0f
                 settings.imageOutputFormat = format
                 settings.previewDisplayMode = mode
@@ -188,6 +190,7 @@ class CameraCaptureIntegrationTest {
             settings.previewDisplayMode = oldPreview
             settings.isXpanMode = oldXpan
             settings.isWdrMode = oldWdr
+            settings.isAdaptiveWdrMeteringEnabled = oldAdaptiveWdr
             settings.evVal = oldEv
             settings.save(emptyList())
         }

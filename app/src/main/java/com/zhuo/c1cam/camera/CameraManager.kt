@@ -10,17 +10,23 @@ import com.zhuo.c1cam.capture.CaptureMetadata
 import com.zhuo.c1cam.capture.CaptureProcessingStage
 import com.zhuo.c1cam.capture.CaptureProcessingStatus
 import com.zhuo.c1cam.capture.CaptureProcessingTracker
+import com.zhuo.c1cam.metering.CameraAlgorithmRegistry
+import com.zhuo.c1cam.metering.ExposureContext
+import com.zhuo.c1cam.metering.SceneExposureAnalyzer
+import com.zhuo.c1cam.metering.SceneExposureMetrics
 import com.zhuo.c1cam.processing.LutUtils
 import com.zhuo.c1cam.processing.LocalToneMapping
 import com.zhuo.c1cam.processing.LivePreviewGlView
 import com.zhuo.c1cam.processing.GlRectificationUtils
 import com.zhuo.c1cam.processing.ImageProcessor
 import com.zhuo.c1cam.processing.Lut3D
+import com.zhuo.c1cam.processing.ToneMappingParams
 import com.zhuo.c1cam.settings.AppSettings
 import com.zhuo.c1cam.settings.PreviewDisplayMode
 import com.zhuo.c1cam.ui.OverlayView
 import com.zhuo.c1cam.xpan.NormalizedMeteringRegion
 import com.zhuo.c1cam.xpan.XpanFrameLayoutModel
+import com.zhuo.c1cam.xpan.XpanMeteringFrame
 import com.zhuo.c1cam.xpan.XpanMeteringMode
 import com.zhuo.c1cam.xpan.XpanMeteringRegionModel
 import com.zhuo.c1cam.xpan.XpanMode
@@ -54,12 +60,13 @@ import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.DisplayOrientedMeteringPointFactory
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
-import androidx.camera.core.MeteringPointFactory
+import androidx.camera.core.MeteringPoint
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -72,9 +79,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.abs
-import kotlin.math.ln
-import kotlin.math.sqrt
 import kotlin.math.roundToInt
 
 private const val TAP_TO_FOCUS_DURATION_SECONDS = 15L
@@ -106,9 +110,17 @@ class CameraManager(
     private var lastTelemetryDispatchElapsedMs = 0L
     private var lastSoftwareMeteringUpdateElapsedMs = 0L
     private var lastLoggedMeteringMode: XpanMeteringMode? = null
+    private val exposureLock = Any()
     private var lastAppliedExposureCompensationIndex: Int? = null
     @Volatile
     private var xpanSoftwareMeteringCorrectionEv = 0f
+    @Volatile
+    private var activeWdrHighlightBiasEv = 0f
+    @Volatile
+    private var latestExposureMetrics: SceneExposureMetrics? = null
+    @Volatile
+    private var isPreviewUseCaseBound: Boolean = false
+    private var boundSessionConfig: CameraSessionConfig? = null
     @Volatile
     private var latestPreviewSourceAspectRatio: Float = 3f / 4f
     @Volatile
@@ -117,6 +129,9 @@ class CameraManager(
     private var latestCaptureMetadata: CaptureMetadata? = null
     @Volatile
     private var latestStillCaptureMetadata: CaptureMetadata? = null
+    private val stillMetadataByTimestamp = object : LinkedHashMap<Long, CaptureMetadata>(24, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, CaptureMetadata>?): Boolean = size > 16
+    }
     @Volatile
     private var targetRotation: Int = Surface.ROTATION_0
     val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -124,7 +139,7 @@ class CameraManager(
     private val captureCallbackExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val rawSaveExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val rawImageWriter = RawImageWriter(activity)
-    private val frameResults = FrameResultStore<TotalCaptureResult>()
+    private val frameResults = FrameResultStore<TotalCaptureResult>(capacity = 32)
     private var rawCharacteristics: CameraCharacteristics? = null
     private var rawAnalysisPreview: LivePreviewGlView? = null
     private var rectifiedGlPreview: LivePreviewGlView? = null
@@ -139,11 +154,14 @@ class CameraManager(
 
     @OptIn(ExperimentalCamera2Interop::class)
     fun startCamera() {
-        if (appSettings.isXpanMode) {
+        synchronized(exposureLock) {
             xpanSoftwareMeteringCorrectionEv = 0f
+            activeWdrHighlightBiasEv = if (appSettings.isWdrMode) LocalToneMapping.HIGHLIGHT_BIAS_EV else 0f
             lastSoftwareMeteringUpdateElapsedMs = 0L
+            lastAppliedExposureCompensationIndex = null
         }
-        lastAppliedExposureCompensationIndex = null
+        latestExposureMetrics = null
+        boundSessionConfig = currentSessionConfig()
         val cameraProviderFuture = ProcessCameraProvider.getInstance(activity)
 
         val cameraCaptureCallback = createAfStateCaptureCallback()
@@ -165,8 +183,6 @@ class CameraManager(
                         .build()
                 )
             }
-            Camera2Interop.Extender(previewBuilder)
-                .setSessionCaptureCallback(cameraCaptureCallback)
             val previewUseCase = previewBuilder.build().also {
                 it.setSurfaceProvider(viewFinder.surfaceProvider)
             }
@@ -195,6 +211,7 @@ class CameraManager(
             } else {
                 imageCaptureBuilder.useYuvBuffer()
             }
+            // Register once on ImageCapture (which is always bound) to avoid duplicate per-frame callbacks.
             Camera2Interop.Extender(imageCaptureBuilder)
                 .setSessionCaptureCallback(cameraCaptureCallback)
             val imageCaptureUseCase = imageCaptureBuilder.build()
@@ -202,7 +219,9 @@ class CameraManager(
 
             val requestedAnalysisPolicy = PreviewAnalysisPolicy.forMode(
                 appSettings.previewDisplayMode,
-                appSettings.isXpanMode, appSettings.isWdrMode
+                appSettings.isXpanMode,
+                appSettings.isWdrMode,
+                appSettings.xpanMeteringMode
             )
             // RAW + JPEG + analysis is a guaranteed three-stream combination at preview
             // resolution. A fourth Preview stream is not guaranteed, even on RAW devices.
@@ -215,7 +234,7 @@ class CameraManager(
                     analysisHeight = if (appSettings.isXpanMode) XpanMode.PREVIEW_HEIGHT else 720)
             } else requestedAnalysisPolicy
             val glPreview = configureGlPreview(
-                cameraSurface = useAnalysisPreview && (appSettings.isXpanMode || cameraWdrPreview),
+                cameraSurface = useAnalysisPreview && (appSettings.isXpanMode || appSettings.previewDisplayMode == PreviewDisplayMode.CAMERA),
                 rectified = !appSettings.isXpanMode && appSettings.previewDisplayMode == PreviewDisplayMode.RECTIFIED
             )
             val imageAnalysisUseCase = createImageAnalysis(previewAnalysisPolicy)
@@ -231,40 +250,58 @@ class CameraManager(
                     val analyzeFrame = previewAnalysisPolicy.shouldProcessFrame(frameIndex)
                     if (appSettings.isXpanMode) {
                         if (analyzeFrame) {
-                            val lumaAnalysis = analyzeXpanLuma(imageProxy)
-                            latestHistogram = lumaAnalysis.histogram
-                            updateXpanSoftwareMetering(lumaAnalysis.meteredLuma)
+                            val metrics = analyzeSceneExposure(imageProxy, isXpan = true)
+                            latestExposureMetrics = metrics
+                            latestHistogram = metrics.histogram64
+                            updateSoftwareExposure(metrics)
                             dispatchCameraTelemetry()
                         }
                         // Metering can run at a lower rate; the viewfinder displays every frame.
                         if (useAnalysisPreview && glPreview != null) {
                             val geometry = PreviewFrameGeometry.forXpan(imageProxy.width, imageProxy.height,
                                 imageProxy.imageInfo.rotationDegrees, appSettings.xpanAspectRatio)
+                            val params = currentToneMappingParams()
                             handedToDisplay = true
-                            glPreview.submit(imageProxy, geometry, if (appSettings.isWdrMode) lutProvider() else null, appSettings.isWdrMode)
+                            glPreview.submit(imageProxy, geometry, lutProvider(), appSettings.isWdrMode, params)
                         } else if (useAnalysisPreview && analyzeFrame) {
                             showBitmapPreviewFallback(imageProxy)
                         }
                         return@setAnalyzer
                     }
                     if (!analyzeFrame) return@setAnalyzer
-                    if (cameraWdrPreview) {
+                    // Analyze exposure every 2nd processed frame in Normal mode when WDR or ETTR metering is active.
+                    if ((appSettings.isWdrMode || appSettings.xpanMeteringMode == XpanMeteringMode.HIGHLIGHT_WEIGHTED) &&
+                        frameIndex % 2L == 0L
+                    ) {
+                        val metrics = analyzeSceneExposure(imageProxy, isXpan = false)
+                        latestExposureMetrics = metrics
+                        latestHistogram = metrics.histogram64
+                        updateSoftwareExposure(metrics)
+                        dispatchCameraTelemetry()
+                    }
+                    if (cameraWdrPreview || (useAnalysisPreview && appSettings.previewDisplayMode == PreviewDisplayMode.CAMERA)) {
                         if (glPreview != null) {
                             val geometry = PreviewFrameGeometry.forCamera(imageProxy.width, imageProxy.height,
                                 imageProxy.imageInfo.rotationDegrees)
+                            val params = currentToneMappingParams()
                             handedToDisplay = true
-                            glPreview.submit(imageProxy, geometry, null, appSettings.isWdrMode)
+                            glPreview.submit(imageProxy, geometry, null, appSettings.isWdrMode, params)
                         } else showBitmapPreviewFallback(imageProxy)
+                        return@setAnalyzer
+                    }
+                    if (appSettings.previewDisplayMode == PreviewDisplayMode.CAMERA) {
+                        // Analysis-only pass (e.g., Normal mode Highlight-Weighted ETTR without WDR).
                         return@setAnalyzer
                     }
                     val points = overlay.getNormalizedPoints()
                     val viewW = viewFinder.width
                     val viewH = viewFinder.height
                     if (points.size != 4 || viewW <= 0 || viewH <= 0) return@setAnalyzer
+                    val params = currentToneMappingParams()
                     if (glPreview == null) {
                         val bitmap = imageProcessor.processForPreview(imageProxy, points, viewW, viewH,
                             appSettings.targetAspectRatio, lutProvider(), appSettings.isCropModeOff,
-                            appSettings.focalLength, appSettings.noCropAspectRatio, appSettings.isWdrMode)
+                            appSettings.focalLength, appSettings.noCropAspectRatio, appSettings.isWdrMode, params)
                         activity.runOnUiThread {
                             if (appSettings.previewDisplayMode == PreviewDisplayMode.RECTIFIED) {
                                 previewRectified.setImageBitmap(bitmap)
@@ -277,7 +314,7 @@ class CameraManager(
                         appSettings.targetAspectRatio, appSettings.isCropModeOff,
                         appSettings.focalLength, appSettings.noCropAspectRatio, 0)
                     handedToDisplay = true
-                    checkNotNull(glPreview).submit(imageProxy, geometry, lutProvider(), appSettings.isWdrMode)
+                    checkNotNull(glPreview).submit(imageProxy, geometry, lutProvider(), appSettings.isWdrMode, params)
                 } catch (error: Exception) {
                     Log.w("CameraManager", "Preview frame skipped", error)
                 } finally {
@@ -289,6 +326,7 @@ class CameraManager(
                 cameraProvider.unbindAll()
 
                 val useCases = mutableListOf<androidx.camera.core.UseCase>(imageCaptureUseCase)
+                isPreviewUseCaseBound = !useAnalysisPreview
                 if (!useAnalysisPreview) useCases.add(previewUseCase)
                 if (previewAnalysisPolicy.processEveryNthFrame > 0) useCases.add(imageAnalysisUseCase)
                 camera = cameraProvider.bindToLifecycle(activity, cameraSelector, *useCases.toTypedArray())
@@ -307,8 +345,10 @@ class CameraManager(
                 if (useRaw) {
                     // Some RAW cameras cannot combine RAW/JPEG with live analysis.
                     rawCharacteristics = null
-                    configureGlPreview(cameraSurface = useAnalysisPreview && (appSettings.isXpanMode || cameraWdrPreview), rectified = !appSettings.isXpanMode &&
-                        appSettings.previewDisplayMode == PreviewDisplayMode.RECTIFIED)
+                    configureGlPreview(
+                        cameraSurface = useAnalysisPreview && (appSettings.isXpanMode || appSettings.previewDisplayMode == PreviewDisplayMode.CAMERA),
+                        rectified = !appSettings.isXpanMode && appSettings.previewDisplayMode == PreviewDisplayMode.RECTIFIED
+                    )
                     val fallback = ImageCapture.Builder()
                         .useYuvBuffer()
                         .setTargetRotation(targetRotation)
@@ -316,6 +356,7 @@ class CameraManager(
                     val fallbackCapture = fallback.build()
                     try {
                         cameraProvider.unbindAll()
+                        isPreviewUseCaseBound = !useAnalysisPreview
                         val fallbackUseCases = if (useAnalysisPreview) arrayOf(fallbackCapture, imageAnalysisUseCase)
                             else arrayOf(previewUseCase, fallbackCapture, imageAnalysisUseCase)
                         camera = cameraProvider.bindToLifecycle(activity, cameraSelector, *fallbackUseCases)
@@ -337,6 +378,42 @@ class CameraManager(
     fun updatePreviewAnalysisMode() {
         startCamera()
     }
+
+    /**
+     * Rebinds camera use cases only when the stream topology changed (mode, RAW, WDR,
+     * preview display, or ETTR analysis), avoiding unnecessary viewfinder restarts when
+     * changing LUT, JPEG quality, denoise, or UI settings.
+     */
+    fun rebindIfNeeded() {
+        val desired = currentSessionConfig()
+        if (camera == null || boundSessionConfig != desired) {
+            startCamera()
+        } else {
+            synchronized(exposureLock) {
+                if (!appSettings.isWdrMode) {
+                    activeWdrHighlightBiasEv = 0f
+                } else if (!appSettings.isAdaptiveWdrMeteringEnabled) {
+                    activeWdrHighlightBiasEv = LocalToneMapping.HIGHLIGHT_BIAS_EV
+                } else if (activeWdrHighlightBiasEv == 0f) {
+                    activeWdrHighlightBiasEv = LocalToneMapping.HIGHLIGHT_BIAS_EV
+                }
+            }
+            updateCameraSettings()
+            applyFocusMode()
+            setExposureCompensation(appSettings.evVal)
+        }
+    }
+
+    private fun currentSessionConfig(): CameraSessionConfig = CameraSessionConfig(
+        isXpanMode = appSettings.isXpanMode,
+        includesRaw = appSettings.imageOutputFormat.includesRaw,
+        previewDisplayMode = appSettings.previewDisplayMode,
+        isWdrMode = appSettings.isWdrMode,
+        needsNormalAnalysis = !appSettings.isXpanMode &&
+            appSettings.previewDisplayMode == PreviewDisplayMode.CAMERA &&
+            !appSettings.isWdrMode &&
+            appSettings.xpanMeteringMode == XpanMeteringMode.HIGHLIGHT_WEIGHTED
+    )
 
     // CameraX has no public YUV still-output option. Preserve the existing direct YUV
     // GPU path with this narrowly scoped API use, verified against pinned CameraX 1.6.2.
@@ -406,8 +483,8 @@ class CameraManager(
     private fun showBitmapPreviewFallback(image: ImageProxy) {
         val decoded = image.toBitmap()
         val bitmap = if (appSettings.isWdrMode && !decoded.isMutable) decoded.copy(Bitmap.Config.ARGB_8888, true).also { decoded.recycle() } else decoded
-        if (appSettings.isWdrMode) LocalToneMapping.apply(bitmap)
-        val lut = if (appSettings.isXpanMode && appSettings.isWdrMode) lutProvider() else null
+        if (appSettings.isWdrMode) LocalToneMapping.apply(bitmap, currentToneMappingParams())
+        val lut = if (appSettings.isXpanMode) lutProvider() else null
         val graded = if (lut != null) LutUtils.applyLut(bitmap, lut).also {
             if (it !== bitmap) bitmap.recycle()
         } else bitmap
@@ -499,10 +576,11 @@ class CameraManager(
         val exposureCompensationEv = camera?.cameraInfo?.exposureState?.let {
             it.exposureCompensationIndex * it.exposureCompensationStep.toFloat()
         } ?: appSettings.evVal
+        val capturedWdrBiasEv = if (wdrEnabled) activeWdrHighlightBiasEv else 0f
+        val capturedExposureMetrics = latestExposureMetrics
         // Freeze orientation at shutter press; sensor changes during processing must not
         // alter the direction of the photo being saved.
         val savedImageRotationDegrees = savedImageRotationDegreesProvider()
-        latestStillCaptureMetadata = null
 
         captureRequestQueue.enqueue { onImagesDelivered ->
             // CameraX RAW/JPEG requests must finish delivering both buffers before the
@@ -554,7 +632,11 @@ class CameraManager(
                             return
                         }
                         // Keep callback dispatch free so RAW can start writing while JPG is on GPU.
-                        val metadata = latestStillCaptureMetadata ?: latestCaptureMetadata
+                        val timestamp = image.imageInfo.timestamp
+                        val matchedStillMetadata = synchronized(stillMetadataByTimestamp) {
+                            stillMetadataByTimestamp.remove(timestamp)
+                        }
+                        val metadata = matchedStillMetadata ?: latestStillCaptureMetadata ?: latestCaptureMetadata
                         try {
                             captureProcessingExecutor.execute { processBitmap(image, metadata) }
                         } catch (error: RejectedExecutionException) {
@@ -591,6 +673,15 @@ class CameraManager(
                             isAutoWhiteBalance = null,
                             isFlashFired = null
                         )
+                        val toneMappingParams = if (wdrEnabled) {
+                            CameraAlgorithmRegistry.toneParameterEstimator.estimate(
+                                metrics = capturedExposureMetrics,
+                                appliedWdrBiasEv = capturedWdrBiasEv,
+                                iso = captureMetadata.iso
+                            )
+                        } else {
+                            ToneMappingParams.DEFAULT
+                        }
 
                         val processedCapture = try {
                             imageProcessor.processCapturedImage(
@@ -612,7 +703,8 @@ class CameraManager(
                                 jpegQuality,
                                 captureMetadata,
                                 savedImageRotationDegrees,
-                                wdrEnabled
+                                wdrEnabled,
+                                toneMappingParams
                             )
                         } catch (error: Exception) {
                             completion.finish(CaptureOutputCompletion.Output.BITMAP, false)
@@ -703,9 +795,13 @@ class CameraManager(
         val optionsBuilder = CaptureRequestOptions.Builder()
         val cameraInfo = Camera2CameraInfo.from(cam.cameraInfo)
 
-        // Scene modes are allowed to take ownership of the vendor 3A strategy.
-        // Keep them disabled in XPAN so its explicit metering pattern stays authoritative.
-        if (appSettings.isSportsMode && !appSettings.isXpanMode) {
+        // Scene modes take ownership of vendor 3A and conflict with CONTROL_AF_MODE_OFF
+        // (manual focus / AF lock) on many HALs, causing a black preview screen.
+        val allowSceneMode = appSettings.isSportsMode &&
+            !appSettings.isXpanMode &&
+            !appSettings.isAfLocked &&
+            XpanMode.effectiveFocusMode(appSettings.isXpanMode, appSettings.focusMode) == FocusMode.AUTO
+        if (allowSceneMode) {
             val availableSceneModes = cameraInfo.getCameraCharacteristic(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES) ?: IntArray(0)
 
             if (availableSceneModes.contains(CaptureRequest.CONTROL_SCENE_MODE_ACTION)) {
@@ -846,15 +942,27 @@ class CameraManager(
     }
 
     fun setExposureCompensation(evValue: Float) {
-        val meteringCorrection = if (appSettings.isXpanMode) {
-            xpanSoftwareMeteringCorrectionEv
-        } else {
-            0f
+        synchronized(exposureLock) {
+            val softwareCorrection = if (appSettings.isXpanMode ||
+                appSettings.xpanMeteringMode == XpanMeteringMode.HIGHLIGHT_WEIGHTED
+            ) {
+                xpanSoftwareMeteringCorrectionEv
+            } else {
+                0f
+            }
+            val wdrBias = if (appSettings.isWdrMode) {
+                if (activeWdrHighlightBiasEv == 0f) {
+                    activeWdrHighlightBiasEv = LocalToneMapping.HIGHLIGHT_BIAS_EV
+                }
+                activeWdrHighlightBiasEv
+            } else {
+                0f
+            }
+            applyExposureCompensationEvLocked(evValue + softwareCorrection + wdrBias)
         }
-        applyExposureCompensationEv(evValue + meteringCorrection)
     }
 
-    private fun applyExposureCompensationEv(evValue: Float) {
+    private fun applyExposureCompensationEvLocked(totalEv: Float) {
         val cam = camera ?: return
         val exposureState = cam.cameraInfo.exposureState
         if (!exposureState.isExposureCompensationSupported) return
@@ -865,8 +973,7 @@ class CameraManager(
         val stepVal = step.toFloat()
         if (stepVal == 0f) return
 
-        val protectedEv = evValue + if (appSettings.isWdrMode) LocalToneMapping.HIGHLIGHT_BIAS_EV else 0f
-        val index = (protectedEv / stepVal).roundToInt()
+        val index = (totalEv / stepVal).roundToInt()
         val clampedIndex = index.coerceIn(range.lower, range.upper)
         if (lastAppliedExposureCompensationIndex == clampedIndex) return
 
@@ -884,11 +991,21 @@ class CameraManager(
         appSettings.xpanMeteringMode = mode
         // A new metering pattern needs a fresh AE convergence pass.
         appSettings.isAeLocked = false
-        xpanSoftwareMeteringCorrectionEv = 0f
-        lastSoftwareMeteringUpdateElapsedMs = 0L
-        lastLoggedMeteringMode = null
+        synchronized(exposureLock) {
+            xpanSoftwareMeteringCorrectionEv = 0f
+            lastSoftwareMeteringUpdateElapsedMs = 0L
+            lastLoggedMeteringMode = null
+            val wdrBias = if (appSettings.isWdrMode) {
+                if (activeWdrHighlightBiasEv == 0f) {
+                    activeWdrHighlightBiasEv = LocalToneMapping.HIGHLIGHT_BIAS_EV
+                }
+                activeWdrHighlightBiasEv
+            } else {
+                0f
+            }
+            applyExposureCompensationEvLocked(appSettings.evVal + wdrBias)
+        }
         applyCaptureRequestOptions()
-        applyExposureCompensationEv(appSettings.evVal)
     }
 
     fun setAfLocked(locked: Boolean) {
@@ -927,7 +1044,7 @@ class CameraManager(
         appSettings.isAfLocked = false
         val future = cam.cameraControl.startFocusAndMetering(
             FocusMeteringAction.Builder(
-                viewFinder.meteringPointFactory.createPoint(viewFinder.width / 2f, viewFinder.height / 2f, TAP_TO_FOCUS_POINT_SIZE),
+                createMeteringPoint(cam, viewFinder.width / 2f, viewFinder.height / 2f, TAP_TO_FOCUS_POINT_SIZE),
                 FocusMeteringAction.FLAG_AF
             ).setAutoCancelDuration(TAP_TO_FOCUS_DURATION_SECONDS, TimeUnit.SECONDS).build()
         )
@@ -963,9 +1080,8 @@ class CameraManager(
         if (appSettings.focusMode != FocusMode.AUTO) return
 
         val requestId = ++latestTapToFocusRequestId
-        val factory: MeteringPointFactory = viewFinder.meteringPointFactory
-        val afPoint = factory.createPoint(x, y, TAP_TO_FOCUS_POINT_SIZE)
-        val aePoint = factory.createPoint(x, y, TAP_TO_FOCUS_POINT_SIZE * 1.5f)
+        val afPoint = createMeteringPoint(cam, x, y, TAP_TO_FOCUS_POINT_SIZE)
+        val aePoint = createMeteringPoint(cam, x, y, TAP_TO_FOCUS_POINT_SIZE * 1.5f)
         val action = FocusMeteringAction.Builder(
             afPoint,
             FocusMeteringAction.FLAG_AF
@@ -1035,21 +1151,50 @@ class CameraManager(
         )
     }
 
+    /**
+     * Maps view coordinates to sensor metering points even when Preview is unbound
+     * (WDR or RAW+JPG live GL preview), accounting for FIT_CENTER letterboxing.
+     */
+    private fun createMeteringPoint(cam: Camera, viewX: Float, viewY: Float, size: Float): MeteringPoint {
+        if (isPreviewUseCaseBound) {
+            return viewFinder.meteringPointFactory.createPoint(viewX, viewY, size)
+        }
+        val display = viewFinder.display ?: return viewFinder.meteringPointFactory.createPoint(viewX, viewY, size)
+        val viewW = viewFinder.width.toFloat().coerceAtLeast(1f)
+        val viewH = viewFinder.height.toFloat().coerceAtLeast(1f)
+        if (appSettings.isXpanMode) {
+            return DisplayOrientedMeteringPointFactory(display, cam.cameraInfo, viewW, viewH)
+                .createPoint(viewX.coerceIn(0f, viewW), viewY.coerceIn(0f, viewH), size)
+        }
+        val sourceRatio = latestPreviewSourceAspectRatio.takeIf { it > 0f } ?: (3f / 4f)
+        val viewRatio = viewW / viewH
+        val displayedW: Float
+        val displayedH: Float
+        val insetX: Float
+        val insetY: Float
+        if (viewRatio > sourceRatio) {
+            displayedH = viewH
+            displayedW = viewH * sourceRatio
+            insetX = (viewW - displayedW) / 2f
+            insetY = 0f
+        } else {
+            displayedW = viewW
+            displayedH = viewW / sourceRatio
+            insetX = 0f
+            insetY = (viewH - displayedH) / 2f
+        }
+        val localX = (viewX - insetX).coerceIn(0f, displayedW)
+        val localY = (viewY - insetY).coerceIn(0f, displayedH)
+        return DisplayOrientedMeteringPointFactory(display, cam.cameraInfo, displayedW, displayedH)
+            .createPoint(localX, localY, size)
+    }
+
     @OptIn(ExperimentalCamera2Interop::class)
     fun setFocusDistance(sliderValue: Float) {
-        val cam = camera ?: return
-        val cameraInfo = Camera2CameraInfo.from(cam.cameraInfo)
-        val diopter = sliderValueToDiopter(sliderValue, cameraInfo)
+        if (camera == null) return
         appSettings.focusVal = sliderValue
-
-        val options = CaptureRequestOptions.Builder()
-            .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, diopter)
-            .build()
-
-        val cameraControl = Camera2CameraControl.from(cam.cameraControl)
-        cameraControl.setCaptureRequestOptions(options)
-        updateCameraSettings()
+        // Apply the complete option set directly so AE lock, NR, and edge modes are never transiently wiped.
+        applyCaptureRequestOptions()
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
@@ -1127,11 +1272,17 @@ class CameraManager(
                 logAppliedXpanMeteringRequest(request)
                 val captureIntent = request.get(CaptureRequest.CONTROL_CAPTURE_INTENT)
                 if (captureIntent == CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE ||
-                    captureIntent == CaptureRequest.CONTROL_CAPTURE_INTENT_ZERO_SHUTTER_LAG
+                    captureIntent == CaptureRequest.CONTROL_CAPTURE_INTENT_ZERO_SHUTTER_LAG ||
+                    captureIntent == CaptureRequest.CONTROL_CAPTURE_INTENT_MANUAL
                 ) {
                     latestStillCaptureMetadata = metadata
-                    if (rawCharacteristics != null) {
-                        result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { frameResults.put(it, result) }
+                    result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { ts ->
+                        synchronized(stillMetadataByTimestamp) {
+                            stillMetadataByTimestamp[ts] = metadata
+                        }
+                        if (rawCharacteristics != null) {
+                            frameResults.put(ts, result)
+                        }
                     }
                 }
 
@@ -1179,84 +1330,68 @@ class CameraManager(
         cam.cameraControl.setZoomRatio(desiredZoom.coerceIn(1f, maxZoom))
     }
 
-    private fun analyzeXpanLuma(image: ImageProxy): XpanLumaAnalysis {
-        val bins = IntArray(64)
-        val plane = image.planes.firstOrNull()
-            ?: return XpanLumaAnalysis(FloatArray(64), XPAN_METERING_TARGET_LUMA)
+    private fun analyzeSceneExposure(image: ImageProxy, isXpan: Boolean): SceneExposureMetrics {
+        val plane = image.planes.firstOrNull() ?: return SceneExposureMetrics.empty()
         val buffer = plane.buffer.duplicate()
-        val rowStride = plane.rowStride
-        val pixelStride = plane.pixelStride
-        val sampleStep = 4
-        var sampledPixels = 0
-        var weightedLumaSum = 0f
-        var meteringWeightSum = 0f
-        val meteringFrame = XpanSoftwareMeteringModel.frameFor(
-            image.width,
-            image.height,
-            appSettings.xpanAspectRatio
-        )
-
-        var y = meteringFrame.top
-        while (y < meteringFrame.bottom) {
-            var x = meteringFrame.left
-            while (x < meteringFrame.right) {
-                val index = y * rowStride + x * pixelStride
-                if (index < buffer.limit()) {
-                    val luminance = buffer.get(index).toInt() and 0xFF
-                    bins[(luminance * bins.size / 256).coerceAtMost(bins.lastIndex)] += 1
-                    sampledPixels += 1
-                    val normalizedX = (x - meteringFrame.left + 0.5f) / meteringFrame.width
-                    val normalizedY = (y - meteringFrame.top + 0.5f) / meteringFrame.height
-                    val weight = XpanSoftwareMeteringModel.sampleWeight(
-                        appSettings.xpanMeteringMode,
-                        normalizedX,
-                        normalizedY
-                    )
-                    if (weight > 0f) {
-                        weightedLumaSum +=
-                            XpanSoftwareMeteringModel.normalizeVideoLuma(luminance) * weight
-                        meteringWeightSum += weight
-                    }
-                }
-                x += sampleStep
-            }
-            y += sampleStep
-        }
-        if (sampledPixels == 0) {
-            return XpanLumaAnalysis(FloatArray(bins.size), XPAN_METERING_TARGET_LUMA)
-        }
-        val peak = bins.maxOrNull()?.coerceAtLeast(1) ?: 1
-        val histogram = FloatArray(bins.size) { index ->
-            sqrt(bins[index].toFloat() / peak.toFloat())
-        }
-        val meteredLuma = if (meteringWeightSum > 0f) {
-            weightedLumaSum / meteringWeightSum
+        val frame = if (isXpan) {
+            XpanSoftwareMeteringModel.frameFor(
+                image.width,
+                image.height,
+                appSettings.xpanAspectRatio
+            )
         } else {
-            XPAN_METERING_TARGET_LUMA
+            XpanMeteringFrame(0, 0, image.width, image.height)
         }
-        return XpanLumaAnalysis(histogram, meteredLuma)
+        return SceneExposureAnalyzer.analyzeLumaPlane(
+            buffer = buffer,
+            bufferLimit = buffer.limit(),
+            rowStride = plane.rowStride,
+            pixelStride = plane.pixelStride,
+            imageWidth = image.width,
+            imageHeight = image.height,
+            frame = frame,
+            mode = appSettings.xpanMeteringMode,
+            weightProvider = CameraAlgorithmRegistry.meteringWeightProvider,
+            previousMetrics = latestExposureMetrics,
+            sampleStep = 4
+        )
     }
 
-    private fun updateXpanSoftwareMetering(meteredLuma: Float) {
-        if (!appSettings.isXpanMode || appSettings.isAeLocked) return
+    private fun updateSoftwareExposure(metrics: SceneExposureMetrics) {
+        if (appSettings.isAeLocked) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastSoftwareMeteringUpdateElapsedMs < SOFTWARE_METERING_INTERVAL_MS) return
         lastSoftwareMeteringUpdateElapsedMs = now
 
-        val safeLuma = meteredLuma.coerceIn(0.03f, 0.97f)
-        val errorEv = (
-            ln(LocalToneMapping.meteringTarget(XPAN_METERING_TARGET_LUMA, appSettings.isWdrMode, appSettings.evVal) / safeLuma) / LN_2
-            ).coerceIn(-SOFTWARE_METERING_MAX_STEP_EV, SOFTWARE_METERING_MAX_STEP_EV)
-        if (abs(errorEv) < SOFTWARE_METERING_DEAD_BAND_EV) return
+        val meta = latestCaptureMetadata
+        synchronized(exposureLock) {
+            val context = ExposureContext(
+                mode = appSettings.xpanMeteringMode,
+                userEv = appSettings.evVal,
+                wdrEnabled = appSettings.isWdrMode,
+                isXpanMode = appSettings.isXpanMode,
+                adaptiveHighlightProtection = appSettings.isAdaptiveWdrMeteringEnabled,
+                previousCorrectionEv = xpanSoftwareMeteringCorrectionEv,
+                previousWdrBiasEv = activeWdrHighlightBiasEv,
+                iso = meta?.iso,
+                exposureTimeNs = meta?.exposureTimeNs
+            )
+            val decision = CameraAlgorithmRegistry.exposurePolicy.evaluate(metrics, context)
+            xpanSoftwareMeteringCorrectionEv = decision.softwareCorrectionEv
+            activeWdrHighlightBiasEv = decision.wdrHighlightBiasEv
+            if (decision.shouldApply) {
+                applyExposureCompensationEvLocked(decision.totalExposureEv(appSettings.evVal))
+            }
+        }
+    }
 
-        val previousCorrection = xpanSoftwareMeteringCorrectionEv
-        val updatedCorrection = (
-            previousCorrection + errorEv * SOFTWARE_METERING_RESPONSE
-            ).coerceIn(-SOFTWARE_METERING_MAX_CORRECTION_EV, SOFTWARE_METERING_MAX_CORRECTION_EV)
-        if (abs(updatedCorrection - previousCorrection) < SOFTWARE_METERING_MIN_UPDATE_EV) return
-
-        xpanSoftwareMeteringCorrectionEv = updatedCorrection
-        applyExposureCompensationEv(appSettings.evVal + updatedCorrection)
+    private fun currentToneMappingParams(): ToneMappingParams {
+        if (!appSettings.isWdrMode) return ToneMappingParams.DEFAULT
+        return CameraAlgorithmRegistry.toneParameterEstimator.estimate(
+            metrics = latestExposureMetrics,
+            appliedWdrBiasEv = activeWdrHighlightBiasEv,
+            iso = latestCaptureMetadata?.iso
+        )
     }
 
     private fun logAppliedXpanMeteringRequest(request: CaptureRequest) {
@@ -1281,10 +1416,16 @@ class CameraManager(
         if (now - lastTelemetryDispatchElapsedMs < TELEMETRY_INTERVAL_MS) return
         lastTelemetryDispatchElapsedMs = now
         val metadata = latestCaptureMetadata
+        val metrics = latestExposureMetrics
         val telemetry = XpanTelemetry(
             histogram = latestHistogram,
             iso = metadata?.iso,
-            exposureTimeNs = metadata?.exposureTimeNs
+            exposureTimeNs = metadata?.exposureTimeNs,
+            highlightClipFraction = metrics?.highlightClipFraction ?: 0f,
+            shadowCrushFraction = metrics?.shadowCrushFraction ?: 0f,
+            dynamicRangeStops = metrics?.dynamicRangeStops ?: 0f,
+            appliedEvBias = metadata?.exposureCompensationEv ?: appSettings.evVal,
+            wdrHighlightBiasEv = if (appSettings.isWdrMode) activeWdrHighlightBiasEv else 0f
         )
         activity.runOnUiThread {
             onCameraTelemetryUpdated(telemetry)
@@ -1292,8 +1433,8 @@ class CameraManager(
     }
 
     fun shutdown() {
-        rawAnalysisPreview?.setActive(false)
-        rectifiedGlPreview?.setActive(false)
+        rawAnalysisPreview?.releaseGl()
+        rectifiedGlPreview?.releaseGl()
         shutdownExecutor(cameraExecutor)
         shutdownExecutor(captureCallbackExecutor)
         shutdownExecutor(rawSaveExecutor)
@@ -1330,18 +1471,14 @@ class CameraManager(
         private const val MAX_CAPTURES_IN_FLIGHT = 2
         private const val EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS = 5L
         private const val TELEMETRY_INTERVAL_MS = 120L
-        private const val SOFTWARE_METERING_INTERVAL_MS = 280L
-        private const val XPAN_METERING_TARGET_LUMA = 0.42f
-        private const val SOFTWARE_METERING_RESPONSE = 0.32f
-        private const val SOFTWARE_METERING_MAX_STEP_EV = 0.75f
-        private const val SOFTWARE_METERING_MAX_CORRECTION_EV = 2f
-        private const val SOFTWARE_METERING_DEAD_BAND_EV = 0.08f
-        private const val SOFTWARE_METERING_MIN_UPDATE_EV = 0.04f
-        private const val LN_2 = 0.6931472f
+        private const val SOFTWARE_METERING_INTERVAL_MS = 240L
     }
 }
 
-private data class XpanLumaAnalysis(
-    val histogram: FloatArray,
-    val meteredLuma: Float
+private data class CameraSessionConfig(
+    val isXpanMode: Boolean,
+    val includesRaw: Boolean,
+    val previewDisplayMode: PreviewDisplayMode,
+    val isWdrMode: Boolean,
+    val needsNormalAnalysis: Boolean
 )
