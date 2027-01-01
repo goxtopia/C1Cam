@@ -149,7 +149,7 @@ internal class LyraRawBinningEngine(private val context: Context) {
             floorRgb
         } else {
             val sigmaNormMap = RawBayerBinningMath.computeSigmaNormMap(packed, noiseProfile)
-            val (predRgb, count, backend) = runTiledInferenceWithRetry(packed, sigmaNormMap)
+            val (predRgb, count, backend) = runTiledInferenceWithRetry(packed, sigmaNormMap, floorRgb)
             tileCount = count
             backendUsed = backend
             val strengthBlended = RawBayerBinningMath.blendResidualWithFloor(
@@ -217,11 +217,12 @@ internal class LyraRawBinningEngine(private val context: Context) {
 
     private fun runTiledInferenceWithRetry(
         packed: RawBayerBinningMath.PackedRggbFrame,
-        sigmaNormMap: FloatArray
+        sigmaNormMap: FloatArray,
+        floorRgb: FloatArray
     ): TiledInferenceOutput {
         val engine = getOrCreateEngine()
         return try {
-            runTiledInferenceOnEngine(packed, sigmaNormMap, engine)
+            runTiledInferenceOnEngine(packed, sigmaNormMap, floorRgb, engine)
         } catch (firstError: Throwable) {
             if (engine is ActiveEngine.NativeQnn) {
                 // Transient DSP/FastRPC hiccup: recreate the QNN context ONCE before degrading
@@ -234,12 +235,12 @@ internal class LyraRawBinningEngine(private val context: Context) {
                         activeEngine?.close()
                         activeEngine = retriedQnn
                     }
-                    runCatching { return runTiledInferenceOnEngine(packed, sigmaNormMap, retriedQnn) }
+                    runCatching { return runTiledInferenceOnEngine(packed, sigmaNormMap, floorRgb, retriedQnn) }
                         .onFailure { Log.w(TAG, "QNN HTP retry failed; using CPU EP for this photo", it) }
                 }
                 val cpuFallback = createOrtCpuEngine()
                 try {
-                    runTiledInferenceOnEngine(packed, sigmaNormMap, cpuFallback)
+                    runTiledInferenceOnEngine(packed, sigmaNormMap, floorRgb, cpuFallback)
                 } finally {
                     cpuFallback.close()
                 }
@@ -252,6 +253,7 @@ internal class LyraRawBinningEngine(private val context: Context) {
     private fun runTiledInferenceOnEngine(
         packed: RawBayerBinningMath.PackedRggbFrame,
         sigmaNormMap: FloatArray,
+        floorRgb: FloatArray,
         engine: ActiveEngine
     ): TiledInferenceOutput {
         val tiles = RawBayerBinningMath.buildTilePlan(
@@ -289,6 +291,13 @@ internal class LyraRawBinningEngine(private val context: Context) {
                     tile.width,
                     tile.height
                 )
+                RawBayerBinningMath.anchorTileMeanToFloorInPlace(
+                    tileRgbChw = cropped,
+                    fullFloorChw = floorRgb,
+                    frameWidth = packed.width,
+                    frameHeight = packed.height,
+                    tile = tile
+                )
                 return TiledInferenceOutput(cropped, 1, engine.backend)
             }
 
@@ -314,6 +323,13 @@ internal class LyraRawBinningEngine(private val context: Context) {
                     STATIC_TILE_SIZE,
                     tile.width,
                     tile.height
+                )
+                RawBayerBinningMath.anchorTileMeanToFloorInPlace(
+                    tileRgbChw = croppedOut,
+                    fullFloorChw = floorRgb,
+                    frameWidth = packed.width,
+                    frameHeight = packed.height,
+                    tile = tile
                 )
                 RawBayerBinningMath.accumulateWeightedTile(
                     accumChw = accumChw,

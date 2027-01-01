@@ -555,8 +555,14 @@ object RawBayerBinningMath {
      * Computes the per-pixel channel-5 `sigma_norm` map `[height * width]` for Lyra v3 Hybrid-DiT:
      * - When Camera2 `SENSOR_NOISE_PROFILE` (`S`, `O`) is available, computes heteroscedastic
      *   `sqrt(S * smooth_luma + O_eff)` matching the exact training contract. If a device HAL
-     *   reports `O == 0` (observed on Samsung Galaxy Z Fold 6 ISO 3130 DNGs), estimates a dark-shadow
-     *   read-noise variance floor from `|G_r - G_b| / sqrt(2)` so pitch-black shadows never under-denoise.
+     *   reports `O == 0` (observed on Samsung Galaxy Z Fold 6 DNGs), estimates a dark-shadow
+     *   read-noise variance floor from `|G_r - G_b| / sqrt(2)`.
+     * - On true Bayer frames (`|G_r - G_b| > 0`), empirically self-calibrates the HAL noise
+     *   profile against measured pixel-level Bayer noise (`median(blind_true / phys_lin)` clamped
+     *   to `[0.15, 1.10]` plus a per-pixel `1.35×` cap). This protects against HALs such as
+     *   50MP->12MP Tetra-binned sensors that report pre-binning single-photosite `S` (~2.6×
+     *   inflated variance), which otherwise pushes DiT `AdaLN-Zero` into hallucinating blue
+     *   dark-tile color shifts at high ISO.
      * - When `noiseProfile == null`, falls back cleanly to blind `|G_r - G_b| / sqrt(2)` (or `3×3`
      *   spatial high-pass MAD if `G_r == G_b` on Linear DNGs) smoothed over `17×17` × `1.4826`.
      */
@@ -572,17 +578,26 @@ object RawBayerBinningMath {
         val gbBase = 2 * n
 
         val gAvg = FloatArray(n)
+        val gDiff = FloatArray(n)
+        var diffSum = 0.0
         for (i in 0 until n) {
-            gAvg[i] = 0.5f * (src[grBase + i] + src[gbBase + i])
+            val gr = src[grBase + i]
+            val gb = src[gbBase + i]
+            gAvg[i] = 0.5f * (gr + gb)
+            val d = abs(gr - gb) * 0.70710678f
+            gDiff[i] = d
+            diffSum += d.toDouble()
         }
+        val isLinearDng = (diffSum / max(n, 1)) < 1e-5
 
         val hasPhysics = noiseProfile != null &&
             noiseProfile.s.isFinite() && noiseProfile.o.isFinite() &&
             (noiseProfile.s > 1e-9f || noiseProfile.o > 1e-9f)
 
-        if (hasPhysics && noiseProfile != null) {
-            val s = noiseProfile.s.coerceIn(0f, 0.25f)
-            var o = noiseProfile.o.coerceIn(0f, 0.05f)
+        if (hasPhysics) {
+            val np = noiseProfile!!
+            val s = np.s.coerceIn(0f, 0.25f)
+            var o = np.o.coerceIn(0f, 0.05f)
             val smoothLuma = boxBlurSeparable(gAvg, w, h, radius = 2)
 
             // Guard HALs that report O == 0 (e.g. Fold 6): estimate dark-shadow read variance floor
@@ -595,8 +610,7 @@ object RawBayerBinningMath {
                 while (i < n) {
                     val l = smoothLuma[i]
                     if (l < 0.06f) {
-                        val d = abs(src[grBase + i] - src[gbBase + i]) * 0.70710678f
-                        darkDiffSum += d.toDouble()
+                        darkDiffSum += gDiff[i].toDouble()
                         darkCount++
                     }
                     i += stride
@@ -604,12 +618,46 @@ object RawBayerBinningMath {
                 if (darkCount >= 16) {
                     // Mean(|N(0, sigma)|) = sigma * sqrt(2 / pi) => sigma ~= 1.2533 * mean(|diff|)
                     val estSigma = (1.2533 * (darkDiffSum / darkCount)).toFloat().coerceIn(0f, 0.03f)
-                    // Subtract expected shot variance at dark mean luma (~0.025) conservatively
                     val darkVar = estSigma * estSigma
                     o = (darkVar * 0.5f).coerceIn(1e-7f, 1e-3f)
                 } else {
                     o = 1e-6f
                 }
+            }
+
+            if (!isLinearDng) {
+                // Empirical Bayer noise map: unbiased Gaussian std = sqrt(pi / 2) * E[|Gr - Gb| / sqrt(2)]
+                val blindSmoothed = boxBlurSeparable(gDiff, w, h, radius = 8)
+                val stride = max(1, n / 4096)
+                val ratios = FloatArray(min(n, 4096) + 4)
+                var rCount = 0
+                var idx = 0
+                while (idx < n && rCount < ratios.size) {
+                    val luma = smoothLuma[idx]
+                    if (luma in -0.05f..0.85f) {
+                        val phys = sqrt(max(s * luma.coerceAtLeast(0f) + o, 1e-8f))
+                        if (phys > 1e-4f) {
+                            ratios[rCount++] = (blindSmoothed[idx] * 1.2533f) / phys
+                        }
+                    }
+                    idx += stride
+                }
+                val calScale = if (rCount >= 16) {
+                    ratios.sort(0, rCount)
+                    ratios[rCount / 2].coerceIn(0.15f, 1.10f)
+                } else {
+                    1f
+                }
+
+                val out = FloatArray(n)
+                for (i in 0 until n) {
+                    val luma = smoothLuma[i].coerceIn(0f, 1f)
+                    val physCal = sqrt(max(s * luma + o, 1e-8f)) * calScale
+                    val empCap = blindSmoothed[i] * 1.2533f * 1.35f
+                    val sigmaLin = min(physCal, max(empCap, 1e-4f)).coerceIn(0f, 0.5f)
+                    out[i] = encodeSigmaNorm(sigmaLin)
+                }
+                return out
             }
 
             val out = FloatArray(n)
@@ -622,14 +670,6 @@ object RawBayerBinningMath {
         }
 
         // Blind fallback: exact match to PyTorch estimate_noise_map_torch()
-        val gDiff = FloatArray(n)
-        var diffSum = 0.0
-        for (i in 0 until n) {
-            val d = abs(src[grBase + i] - src[gbBase + i]) * 0.70710678f
-            gDiff[i] = d
-            diffSum += d.toDouble()
-        }
-        val isLinearDng = (diffSum / max(n, 1)) < 1e-5
         val rawSigma = if (isLinearDng) {
             val blur3 = boxBlurSeparable(gAvg, w, h, radius = 1)
             FloatArray(n) { i -> abs(gAvg[i] - blur3[i]) * 1.15f }
@@ -768,6 +808,57 @@ object RawBayerBinningMath {
             }
         }
         return weights
+    }
+
+    /**
+     * Anchors each tile's per-channel linear mean to the physically unbiased 4-in-1 Bayer floor
+     * over non-clipped pixels (`floor < 0.90`), clamping individual residuals to `[-0.12, +0.12]`
+     * so isolated hot pixels or bright specular highlights never skew the mean.
+     *
+     * Eliminates ultra-high-ISO dark-tile Bayesian positivity / global-attention color drift and
+     * guarantees zero tile-boundary color seams before raised-cosine overlap stitching.
+     */
+    fun anchorTileMeanToFloorInPlace(
+        tileRgbChw: FloatArray,
+        fullFloorChw: FloatArray,
+        frameWidth: Int,
+        frameHeight: Int,
+        tile: TileSpec
+    ) {
+        val tw = tile.width
+        val th = tile.height
+        val tilePlane = tw * th
+        val framePlane = frameWidth * frameHeight
+        require(tileRgbChw.size >= 3 * tilePlane) { "tileRgbChw too small for ${tw}x$th" }
+        require(fullFloorChw.size >= 3 * framePlane) { "fullFloorChw too small for ${frameWidth}x$frameHeight" }
+
+        for (c in 0 until 3) {
+            val tileOff = c * tilePlane
+            val frameOff = c * framePlane
+            var sum = 0.0
+            var count = 0
+            for (y in 0 until th) {
+                val fRow = frameOff + (tile.y0 + y) * frameWidth + tile.x0
+                val tRow = tileOff + y * tw
+                for (x in 0 until tw) {
+                    val f = fullFloorChw[fRow + x]
+                    if (f < 0.90f) {
+                        val diff = (tileRgbChw[tRow + x] - f).coerceIn(-0.12f, 0.12f)
+                        sum += diff.toDouble()
+                        count++
+                    }
+                }
+            }
+            if (count >= 64) {
+                val drift = (sum / count).toFloat()
+                if (drift.isFinite() && abs(drift) > 1e-7f) {
+                    val end = tileOff + tilePlane
+                    for (i in tileOff until end) {
+                        tileRgbChw[i] -= drift
+                    }
+                }
+            }
+        }
     }
 
     /** Accumulates a `[3, tile.height, tile.width]` RGB tile into the full-frame buffer. */

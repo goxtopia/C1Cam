@@ -464,4 +464,60 @@ class RawBayerBinningMathTest {
         }
         assertEquals(LyraLumaRetention.DEFAULT, LyraLumaRetention.fromStorageValue("bad"))
     }
+
+    @Test
+    fun selfCalibratedSigmaMapGuardsInflatedHalAndTileAnchorRemovesBlueDrift() {
+        // 1. Inflated HAL noise profile (e.g. Fold 6 50MP->12MP Tetra-binning reporting 3x variance):
+        // True Gr/Gb noise std is ~0.010, but HAL claims S=0.05 (phys_sig ~0.071 at luma=0.10).
+        val w = 48
+        val h = 48
+        val n = w * h
+        val chw = FloatArray(4 * n)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                val d = if ((x + y) % 2 == 0) 0.006f else -0.006f // |Gr-Gb|/sqrt(2) = 0.0085 -> sigma ~0.0106
+                chw[i] = 0.10f
+                chw[n + i] = 0.10f + d
+                chw[2 * n + i] = 0.10f - d
+                chw[3 * n + i] = 0.04f
+            }
+        }
+        val frame = RawBayerBinningMath.PackedRggbFrame(w, h, chw)
+        val inflatedProfile = RawBayerBinningMath.SensorNoiseProfile(s = 0.05f, o = 1e-4f)
+        val calMap = RawBayerBinningMath.computeSigmaNormMap(frame, inflatedProfile)
+        val rawInflatedSig = RawBayerBinningMath.encodeSigmaNorm(kotlin.math.sqrt(0.05f * 0.10f + 1e-4f))
+        val centerSig = calMap[(h / 2) * w + (w / 2)]
+        assertTrue(
+            "Self-calibrated sigma_norm ($centerSig) must shrink far below inflated HAL ($rawInflatedSig)",
+            centerSig < rawInflatedSig * 0.60f && centerSig > 0.15f
+        )
+
+        // 2. Per-tile Zero-DC-Drift anchoring eliminates +0.012 blue drift while ignoring hot pixels
+        val floor = RawBayerBinningMath.computeFloorRgbChw(frame)
+        val tile = RawBayerBinningMath.TileSpec(8, 8, 32, 32)
+        val tp = tile.width * tile.height
+        val tilePred = FloatArray(3 * tp)
+        for (y in 0 until tile.height) {
+            for (x in 0 until tile.width) {
+                val fi = (tile.y0 + y) * w + (tile.x0 + x)
+                val ti = y * tile.width + x
+                tilePred[ti] = floor[fi] - 0.002f              // R drift -0.002
+                tilePred[tp + ti] = floor[n + fi] + 0.007f     // G drift +0.007
+                tilePred[2 * tp + ti] = floor[2 * n + fi] + 0.012f // B drift +0.012 (Smurf blue!)
+            }
+        }
+        // Inject a clipped specular highlight pixel in floor that should be excluded from mean anchoring
+        floor[2 * n + (tile.y0 + 1) * w + (tile.x0 + 1)] = 0.98f
+        tilePred[2 * tp + tile.width + 1] = 0.98f
+
+        RawBayerBinningMath.anchorTileMeanToFloorInPlace(tilePred, floor, w, h, tile)
+
+        // Every normal pixel in the tile now matches floor channel mean within 1e-5!
+        val checkIdx = 16 * tile.width + 16
+        val floorCheckIdx = (tile.y0 + 16) * w + (tile.x0 + 16)
+        assertEquals(floor[floorCheckIdx], tilePred[checkIdx], 1e-5f)
+        assertEquals(floor[n + floorCheckIdx], tilePred[tp + checkIdx], 1e-5f)
+        assertEquals(floor[2 * n + floorCheckIdx], tilePred[2 * tp + checkIdx], 1e-5f)
+    }
 }
