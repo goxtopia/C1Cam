@@ -199,8 +199,12 @@ class RawBayerBinningMathTest {
         val packed = RawBayerBinningMath.PackedRggbFrame(w, h, chw)
         val expectedRgb = RawBayerBinningMath.computeFloorRgbChw(packed)
 
-        val tiles = RawBayerBinningMath.buildTilePlan(w, h, tileSize = 384, overlap = 32)
+        val tiles = RawBayerBinningMath.buildTilePlan(w, h, tileSize = 528, overlap = 20)
         assertTrue("Expected multi-tile plan", tiles.size >= 4)
+
+        // Verify both Fold 6 (2040x1530) and Xperia (2016x1512) fit in exactly 4x3 = 12 tiles
+        assertEquals(12, RawBayerBinningMath.buildTilePlan(2040, 1530).size)
+        assertEquals(12, RawBayerBinningMath.buildTilePlan(2016, 1512).size)
 
         val accum = FloatArray(3 * plane)
         val weights = FloatArray(plane)
@@ -216,7 +220,7 @@ class RawBayerBinningMathTest {
                 frameHeight = h,
                 tile = tile,
                 tileRgbChw = tileFloor,
-                overlap = 32
+                overlap = 20
             )
         }
         RawBayerBinningMath.normalizeAccumulatedRgbInPlace(accum, weights, plane)
@@ -323,16 +327,16 @@ class RawBayerBinningMathTest {
         val packed = RawBayerBinningMath.PackedRggbFrame(w, h, chw)
         val tile = RawBayerBinningMath.TileSpec(0, 0, w, h)
 
-        val padded = RawBayerBinningMath.extractPaddedTileChw(packed, tile, 384, 384)
-        assertEquals(4 * 384 * 384, padded.size)
+        val padded = RawBayerBinningMath.extractPaddedTileChw(packed, tile, 528, 528)
+        assertEquals(4 * 528 * 528, padded.size)
         // Edge replication fills right & bottom margins identically
-        assertEquals(padded[w - 1], padded[383], 1e-6f)
-        assertEquals(padded[(h - 1) * 384 + (w - 1)], padded[383 * 384 + 383], 1e-6f)
+        assertEquals(padded[w - 1], padded[527], 1e-6f)
+        assertEquals(padded[(h - 1) * 528 + (w - 1)], padded[527 * 528 + 527], 1e-6f)
 
         val paddedFloor = RawBayerBinningMath.computeFloorRgbChw(
-            RawBayerBinningMath.PackedRggbFrame(384, 384, padded)
+            RawBayerBinningMath.PackedRggbFrame(528, 528, padded)
         )
-        val cropped = RawBayerBinningMath.cropTileRgbChw(paddedFloor, 384, 384, w, h)
+        val cropped = RawBayerBinningMath.cropTileRgbChw(paddedFloor, 528, 528, w, h)
         val expectedFloor = RawBayerBinningMath.computeFloorRgbChw(packed)
         assertEquals(expectedFloor.size, cropped.size)
         for (i in expectedFloor.indices) {

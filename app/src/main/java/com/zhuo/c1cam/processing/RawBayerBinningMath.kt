@@ -875,6 +875,6 @@ object RawBayerBinningMath {
         return out
     }
 
-    const val DEFAULT_TILE_SIZE = 384
-    const val DEFAULT_TILE_OVERLAP = 32
+    const val DEFAULT_TILE_SIZE = 528
+    const val DEFAULT_TILE_OVERLAP = 20
 }
