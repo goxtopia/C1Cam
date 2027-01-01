@@ -12,6 +12,8 @@ import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PointF
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureResult
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -54,6 +56,133 @@ class ImageProcessor(private val context: Context) {
     // Cached objects
     private val matrix = Matrix()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { isFilterBitmap = true }
+    private val lyraRawBinningEngine = LyraRawBinningEngine(context)
+
+    fun processLyraRawBinningCapture(
+        captureId: Long,
+        rawImageProxy: ImageProxy,
+        characteristics: CameraCharacteristics,
+        captureResult: CaptureResult,
+        strength: LyraBinningStrength,
+        normalizedViewPoints: List<PointF>,
+        viewW: Int,
+        viewH: Int,
+        targetAspectRatio: Float,
+        currentLut: Lut3D?,
+        isCropModeOff: Boolean,
+        focalLength: Int,
+        noCropAspectRatio: Float,
+        outputFormat: ImageOutputFormat,
+        jpegQuality: Int,
+        captureMetadata: CaptureMetadata,
+        savedImageRotationDegrees: Int,
+        wdrEnabled: Boolean = false,
+        toneMappingParams: ToneMappingParams = ToneMappingParams.DEFAULT,
+        closeRawAfterUnpack: () -> Unit = {}
+    ): ProcessedCapture {
+        val processingStartedNanos = SystemClock.elapsedRealtimeNanos()
+        val rotationDegrees = rawImageProxy.imageInfo.rotationDegrees
+
+        val developed = lyraRawBinningEngine.unpackAndDevelop(
+            captureId = captureId,
+            rawImage = rawImageProxy,
+            characteristics = characteristics,
+            captureResult = captureResult,
+            strength = strength,
+            closeRawAfterUnpack = closeRawAfterUnpack
+        )
+
+        var workingBitmap = developed.bitmap
+        try {
+            if (wdrEnabled) {
+                LocalToneMapping.apply(workingBitmap, toneMappingParams)
+            }
+
+            val uprightBitmap = if (rotationDegrees != 0) {
+                val m = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                Bitmap.createBitmap(
+                    workingBitmap,
+                    0,
+                    0,
+                    workingBitmap.width,
+                    workingBitmap.height,
+                    m,
+                    true
+                ).also {
+                    if (it !== workingBitmap) workingBitmap.recycle()
+                }
+            } else {
+                workingBitmap
+            }
+            workingBitmap = uprightBitmap
+
+            val framedBitmap = if (isCropModeOff) {
+                val croppedBitmap = cropForNoCropMode(
+                    uprightBitmap,
+                    focalLength,
+                    noCropAspectRatio
+                ).also {
+                    if (it !== uprightBitmap) uprightBitmap.recycle()
+                }
+                currentLut?.let { lut ->
+                    LutUtils.applyLut(croppedBitmap, lut).also {
+                        if (it !== croppedBitmap) croppedBitmap.recycle()
+                    }
+                } ?: croppedBitmap
+            } else {
+                val mappedPoints = mapPointsToImage(
+                    normalizedViewPoints,
+                    uprightBitmap.width,
+                    uprightBitmap.height,
+                    viewW,
+                    viewH
+                )
+                val rectifiedBitmap = RectificationUtils.rectifyBitmap(
+                    uprightBitmap,
+                    mappedPoints,
+                    targetAspectRatio,
+                    maxDimension = 0
+                ).also {
+                    if (it !== uprightBitmap) uprightBitmap.recycle()
+                }
+                currentLut?.let { lut ->
+                    LutUtils.applyLut(rectifiedBitmap, lut).also {
+                        if (it !== rectifiedBitmap) rectifiedBitmap.recycle()
+                    }
+                } ?: rectifiedBitmap
+            }
+            workingBitmap = framedBitmap
+
+            val finalBitmap = rotateBitmap(framedBitmap, savedImageRotationDegrees).also { rotated ->
+                if (rotated !== framedBitmap) framedBitmap.recycle()
+            }
+            workingBitmap = finalBitmap
+
+            val pixelsReadyNanos = SystemClock.elapsedRealtimeNanos()
+            val pathTag = "lyra_raw_v2_${strength.storageValue}"
+            Log.i(
+                CAPTURE_PERF_TAG,
+                "capture=$captureId stage=lyra_raw_complete path=$pathTag " +
+                    "tiles=${developed.tileCount} unpackMs=${developed.unpackMs} " +
+                    "inferMs=${developed.inferenceMs} developMs=${developed.developMs} " +
+                    "totalPixelsMs=${elapsedMillis(processingStartedNanos, pixelsReadyNanos)} " +
+                    "output=${finalBitmap.width}x${finalBitmap.height}"
+            )
+            return ProcessedCapture(
+                captureId = captureId,
+                bitmap = finalBitmap,
+                outputFormat = outputFormat.bitmapFormat,
+                jpegQuality = JpegQuality.sanitize(jpegQuality),
+                metadata = captureMetadata,
+                processingPath = pathTag,
+                processingStartedNanos = processingStartedNanos,
+                pixelsReadyNanos = pixelsReadyNanos
+            )
+        } catch (error: Throwable) {
+            if (!workingBitmap.isRecycled) workingBitmap.recycle()
+            throw error
+        }
+    }
 
     fun processCapturedImage(
         captureId: Long,
@@ -192,7 +321,8 @@ class ImageProcessor(private val context: Context) {
                 capture.bitmap,
                 capture.outputFormat,
                 capture.jpegQuality,
-                capture.metadata
+                capture.metadata,
+                capture.processingPath
             )
             Log.i(
                 CAPTURE_PERF_TAG,
@@ -326,6 +456,7 @@ class ImageProcessor(private val context: Context) {
     }
 
     fun shutdown() {
+        lyraRawBinningEngine.close()
         StillCaptureGlPipeline.release()
         LutUtils.release()
     }
@@ -535,7 +666,8 @@ class ImageProcessor(private val context: Context) {
         bitmap: Bitmap,
         outputFormat: ImageOutputFormat,
         jpegQuality: Int,
-        metadata: CaptureMetadata
+        metadata: CaptureMetadata,
+        processingPath: String
     ): Boolean {
         val saveStartedNanos = SystemClock.elapsedRealtimeNanos()
         val timestamp = Date(metadata.capturedAtMillis)
@@ -584,7 +716,7 @@ class ImageProcessor(private val context: Context) {
 
             if (outputFormat == ImageOutputFormat.JPEG) {
                 val exifStartedNanos = SystemClock.elapsedRealtimeNanos()
-                writeJpegExif(outputUri, bitmap, metadata)
+                writeJpegExif(outputUri, bitmap, metadata, processingPath)
                 Log.i(
                     CAPTURE_PERF_TAG,
                     "capture=$captureId stage=exif " +
@@ -619,7 +751,8 @@ class ImageProcessor(private val context: Context) {
     private fun writeJpegExif(
         imageUri: Uri,
         bitmap: Bitmap,
-        metadata: CaptureMetadata
+        metadata: CaptureMetadata,
+        processingPath: String
     ) {
         val fileDescriptor = context.contentResolver.openFileDescriptor(imageUri, "rw")
             ?: error("Unable to open JPEG for metadata writing")
@@ -668,10 +801,12 @@ class ImageProcessor(private val context: Context) {
             metadata.isFlashFired?.let {
                 exif.setAttribute(ExifInterface.TAG_FLASH, if (it) "1" else "0")
             }
-            exif.setAttribute(
-                ExifInterface.TAG_USER_COMMENT,
+            val comment = if (processingPath.startsWith("lyra_raw_v2")) {
+                "Processed by C1Cam ($processingPath); equivalent focal length ${metadata.equivalentFocalLengthMm}mm"
+            } else {
                 "Processed by C1Cam; equivalent focal length ${metadata.equivalentFocalLengthMm}mm"
-            )
+            }
+            exif.setAttribute(ExifInterface.TAG_USER_COMMENT, comment)
             exif.saveAttributes()
         }
     }

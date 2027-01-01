@@ -230,6 +230,9 @@ class MainActivity : AppCompatActivity() {
                     if (appSettings.isWdrMode && telemetry.wdrHighlightBiasEv < -0.05f) {
                         append(String.format(java.util.Locale.US, "  ·  WDR %+.1f", telemetry.wdrHighlightBiasEv))
                     }
+                    if (appSettings.isLyraRawBinningEnabled) {
+                        append("  ·  LYRA")
+                    }
                     if (telemetry.highlightClipFraction >= 0.02f) {
                         append("  ·  CLIP")
                     }

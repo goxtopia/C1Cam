@@ -6,6 +6,7 @@ import com.zhuo.c1cam.capture.JpegQuality
 import com.zhuo.c1cam.processing.ChromaDenoiseMode
 import com.zhuo.c1cam.processing.HighIsoPixelBinning
 import com.zhuo.c1cam.processing.LutUtils
+import com.zhuo.c1cam.processing.LyraBinningStrength
 import com.zhuo.c1cam.processing.PixelBinningMode
 import com.zhuo.c1cam.processing.ToneMapPreset
 import com.zhuo.c1cam.settings.AppSettings
@@ -53,6 +54,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var outputFormatValue: TextView
     private lateinit var jpegQualityValue: TextView
     private lateinit var chromaDenoiseValue: TextView
+    private lateinit var lyraRawBinningStrengthValue: TextView
     private lateinit var pixelBinningModeValue: TextView
     private lateinit var pixelBinningThresholdValue: TextView
     private lateinit var inactivityTimeoutValue: TextView
@@ -97,6 +99,7 @@ class SettingsActivity : AppCompatActivity() {
         outputFormatValue = findViewById(R.id.output_format_value)
         jpegQualityValue = findViewById(R.id.jpeg_quality_value)
         chromaDenoiseValue = findViewById(R.id.chroma_denoise_value)
+        lyraRawBinningStrengthValue = findViewById(R.id.lyra_raw_binning_strength_value)
         pixelBinningModeValue = findViewById(R.id.pixel_binning_mode_value)
         pixelBinningThresholdValue = findViewById(R.id.pixel_binning_threshold_value)
         inactivityTimeoutValue = findViewById(R.id.inactivity_timeout_value)
@@ -135,6 +138,9 @@ class SettingsActivity : AppCompatActivity() {
         }
         findViewById<View>(R.id.chroma_denoise_row).setOnClickListener {
             openSelectionPage(SelectionMode.CHROMA_DENOISE)
+        }
+        findViewById<View>(R.id.lyra_raw_binning_strength_row).setOnClickListener {
+            openSelectionPage(SelectionMode.LYRA_RAW_BINNING_STRENGTH)
         }
         findViewById<View>(R.id.pixel_binning_mode_row).setOnClickListener {
             openSelectionPage(SelectionMode.PIXEL_BINNING_MODE)
@@ -195,6 +201,12 @@ class SettingsActivity : AppCompatActivity() {
             appSettings.isEdgeModeOff = it
         }
         bindSwitch(
+            R.id.lyra_raw_binning_switch,
+            appSettings.isLyraRawBinningEnabled
+        ) {
+            appSettings.isLyraRawBinningEnabled = it
+        }
+        bindSwitch(
             R.id.high_iso_pixel_binning_switch,
             appSettings.isHighIsoPixelBinningEnabled
         ) {
@@ -242,6 +254,7 @@ class SettingsActivity : AppCompatActivity() {
             SelectionMode.OUTPUT_FORMAT -> outputFormatChoices()
             SelectionMode.JPEG_QUALITY -> jpegQualityChoices()
             SelectionMode.CHROMA_DENOISE -> chromaDenoiseChoices()
+            SelectionMode.LYRA_RAW_BINNING_STRENGTH -> lyraRawBinningStrengthChoices()
             SelectionMode.PIXEL_BINNING_MODE -> pixelBinningModeChoices()
             SelectionMode.PIXEL_BINNING_THRESHOLD -> pixelBinningThresholdChoices()
             SelectionMode.INACTIVITY_TIMEOUT -> inactivityTimeoutChoices()
@@ -259,6 +272,7 @@ class SettingsActivity : AppCompatActivity() {
             SelectionMode.OUTPUT_FORMAT -> "File format"
             SelectionMode.JPEG_QUALITY -> "JPEG quality"
             SelectionMode.CHROMA_DENOISE -> "Chroma noise reduction"
+            SelectionMode.LYRA_RAW_BINNING_STRENGTH -> "Lyra binning strength"
             SelectionMode.PIXEL_BINNING_MODE -> "Pixel binning mode"
             SelectionMode.PIXEL_BINNING_THRESHOLD -> "High ISO threshold"
             SelectionMode.INACTIVITY_TIMEOUT -> "Auto-exit timeout"
@@ -275,6 +289,8 @@ class SettingsActivity : AppCompatActivity() {
             SelectionMode.OUTPUT_FORMAT -> "JPEG stores capture metadata. PNG preserves pixels losslessly."
             SelectionMode.JPEG_QUALITY -> "Higher quality produces larger JPEG files and takes longer to encode."
             SelectionMode.CHROMA_DENOISE -> "Auto selects strength from the ISO recorded for each capture."
+            SelectionMode.LYRA_RAW_BINNING_STRENGTH ->
+                "Blends ConvNeXt-Lyra v2 residual with the pure 4-in-1 linear RAW floor (0% disables AI)."
             SelectionMode.PIXEL_BINNING_MODE ->
                 "Each output pixel is the exact average of a 2×2 or 4×4 source block."
             SelectionMode.PIXEL_BINNING_THRESHOLD ->
@@ -348,6 +364,10 @@ class SettingsActivity : AppCompatActivity() {
 
             SelectionMode.CHROMA_DENOISE -> {
                 appSettings.chromaDenoiseMode = choice.chromaDenoiseMode ?: return
+            }
+
+            SelectionMode.LYRA_RAW_BINNING_STRENGTH -> {
+                appSettings.lyraRawBinningStrength = choice.lyraBinningStrength ?: return
             }
 
             SelectionMode.PIXEL_BINNING_MODE -> {
@@ -586,6 +606,16 @@ class SettingsActivity : AppCompatActivity() {
         )
     }
 
+    private fun lyraRawBinningStrengthChoices(): List<Choice> {
+        return LyraBinningStrength.entries.map { strength ->
+            Choice(
+                label = strength.choiceLabel,
+                lyraBinningStrength = strength,
+                selected = appSettings.lyraRawBinningStrength == strength
+            )
+        }
+    }
+
     private fun pixelBinningModeChoices(): List<Choice> {
         return PixelBinningMode.entries.map { mode ->
             Choice(
@@ -679,6 +709,7 @@ class SettingsActivity : AppCompatActivity() {
         outputFormatValue.text = appSettings.imageOutputFormat.displayName
         jpegQualityValue.text = appSettings.jpegQuality.toString()
         chromaDenoiseValue.text = appSettings.chromaDenoiseMode.displayName
+        lyraRawBinningStrengthValue.text = appSettings.lyraRawBinningStrength.displayName
         pixelBinningModeValue.text = appSettings.highIsoPixelBinningMode.displayName
         pixelBinningThresholdValue.text = "ISO > ${appSettings.highIsoPixelBinningThreshold}"
         inactivityTimeoutValue.text = InactivityTimeout.label(
@@ -876,6 +907,7 @@ class SettingsActivity : AppCompatActivity() {
         OUTPUT_FORMAT,
         JPEG_QUALITY,
         CHROMA_DENOISE,
+        LYRA_RAW_BINNING_STRENGTH,
         PIXEL_BINNING_MODE,
         PIXEL_BINNING_THRESHOLD,
         INACTIVITY_TIMEOUT,
@@ -892,6 +924,7 @@ class SettingsActivity : AppCompatActivity() {
         val outputFormat: ImageOutputFormat? = null,
         val toneMapPreset: ToneMapPreset? = null,
         val chromaDenoiseMode: ChromaDenoiseMode? = null,
+        val lyraBinningStrength: LyraBinningStrength? = null,
         val pixelBinningMode: PixelBinningMode? = null,
         val xpanUiLayout: XpanUiLayout? = null,
         val xpanInstrumentTheme: XpanInstrumentTheme? = null,

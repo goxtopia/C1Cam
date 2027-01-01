@@ -49,6 +49,14 @@ WDR 采用基底层与细节层分解的局部色调映射，并升级为**曝�
 
 算法参考：[Durand 与 Dorsey 的双边滤波 HDR 色调映射](https://people.csail.mit.edu/fredo/PUBLI/Siggraph2002/)。
 
+### Lyra RAW 4-in-1 神经网络像素合并（v1.5 升级）
+
+内置轻量级线性 RAW 降噪模型 **ConvNeXt-Lyra v2**（9.45 MB ONNX，端侧 ONNX Runtime 分块无缝推理）：
+
+- **物理地板 + 残差混合**：直接从 Camera2 16-bit Bayer `RAW_SENSOR` 解包线性四合一通道 `[R, G_r, G_b, B]`，以无解马赛克的纯四合一物理地板 `[R, 0.5(G_r+G_b), B]` 为基准叠加模型残差，拒绝塑料涂抹感。
+- **可调强度（含纯物理地板 A/B 对比）**：支持 **100%（Clean）/ 80%（Natural 保留轻微颗粒）/ 60%（Subtle）/ 0%（纯四合一物理地板，关闭 AI）**，可在设置 → `IMAGE PIPELINE` → `Lyra RAW 4-in-1 binning` 开启。
+- **Adobe DNG 1.4 色彩一致管线**：完整读取每帧动态黑电平/白电平、白平衡中性点、双光源色温插值 `ForwardMatrix` / `ColorMatrix`（含 Bradford D50→D65 色适应与 CCM 前高光防洋红裁切）及 `POST_RAW_SENSITIVITY_BOOST`，随后无缝衔接 WDR v2.1、焦段/XPAN 构图、透视复原与 3D LUT；支持与 **JPG + DNG** 同时保存原片 DNG，异常时自动回退至硬件 JPEG 管线。
+
 ## 构建与签名
 
 需要 JDK 17、Android SDK 36 和 Android Build Tools 36.0.0。Gradle Wrapper 会下载项目使用的 Gradle 版本。

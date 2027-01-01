@@ -1,6 +1,7 @@
 package com.zhuo.c1cam.camera
 
 import android.annotation.SuppressLint
+import com.zhuo.c1cam.capture.CaptureFallbackCoordinator
 import com.zhuo.c1cam.capture.CaptureRequestQueue
 import com.zhuo.c1cam.capture.CaptureInFlightLimiter
 import com.zhuo.c1cam.capture.CaptureOutputCompletion
@@ -78,6 +79,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
@@ -193,14 +195,20 @@ class CameraManager(
                 ?: return@addListener showCaptureResult("No back camera available")
             val rawSupported = ImageCapture.getImageCaptureCapabilities(cameraInfo)
                 .supportedOutputFormats.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
-            val useRaw = appSettings.imageOutputFormat.includesRaw && rawSupported
+            val needsRaw = appSettings.imageOutputFormat.includesRaw || appSettings.isLyraRawBinningEnabled
+            val useRaw = needsRaw && rawSupported
             rawCharacteristics = if (useRaw) {
                 val manager = activity.getSystemService(android.content.Context.CAMERA_SERVICE)
                     as android.hardware.camera2.CameraManager
                 manager.getCameraCharacteristics(Camera2CameraInfo.from(cameraInfo).cameraId)
             } else null
-            if (appSettings.imageOutputFormat.includesRaw && !useRaw) {
-                showCaptureResult("RAW is not supported by this camera; saving JPG only")
+            if (needsRaw && !useRaw) {
+                val reason = if (appSettings.isLyraRawBinningEnabled) {
+                    "RAW is not supported by this camera; Lyra RAW Binning unavailable"
+                } else {
+                    "RAW is not supported by this camera; saving JPG only"
+                }
+                showCaptureResult(reason)
             }
             val imageCaptureBuilder = ImageCapture.Builder()
                 .setTargetRotation(targetRotation)
@@ -406,7 +414,7 @@ class CameraManager(
 
     private fun currentSessionConfig(): CameraSessionConfig = CameraSessionConfig(
         isXpanMode = appSettings.isXpanMode,
-        includesRaw = appSettings.imageOutputFormat.includesRaw,
+        needsRaw = appSettings.imageOutputFormat.includesRaw || appSettings.isLyraRawBinningEnabled,
         previewDisplayMode = appSettings.previewDisplayMode,
         isWdrMode = appSettings.isWdrMode,
         needsNormalAnalysis = !appSettings.isXpanMode &&
@@ -537,18 +545,32 @@ class CameraManager(
         val captureStartedAt = System.currentTimeMillis()
         val captureStartedElapsedNanos = SystemClock.elapsedRealtimeNanos()
         val outputFormat = appSettings.imageOutputFormat
+        val lyraRawBinningEnabled = appSettings.isLyraRawBinningEnabled
+        val lyraRawBinningStrength = appSettings.lyraRawBinningStrength
         val characteristics = rawCharacteristics
         val includeRaw = capture.outputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG && characteristics != null
-        val completion = CaptureOutputCompletion(includeRaw) { results ->
+        val saveDng = includeRaw && outputFormat.includesRaw
+        val useLyraRaw = includeRaw && lyraRawBinningEnabled
+        val lyraUsedPrimary = AtomicBoolean(false)
+        val completion = CaptureOutputCompletion(saveDng) { results ->
             captureInFlightLimiter.release()
             publishCaptureProcessingStatus(captureProcessingTracker.complete(captureId))
             val jpgSaved = results[CaptureOutputCompletion.Output.BITMAP] == true
             val rawSaved = results[CaptureOutputCompletion.Output.RAW] == true
+            val usedLyra = lyraUsedPrimary.get()
             showCaptureResult(when {
-                includeRaw && jpgSaved && rawSaved -> "JPG + DNG saved to Gallery"
-                includeRaw && jpgSaved -> "JPG saved; DNG failed"
-                includeRaw && rawSaved -> "DNG saved; JPG failed"
-                jpgSaved && outputFormat.includesRaw -> "JPG saved (RAW unavailable)"
+                useLyraRaw && saveDng && jpgSaved && rawSaved ->
+                    if (usedLyra) "Lyra RAW + DNG saved to Gallery" else "JPG + DNG saved (Lyra fallback)"
+                useLyraRaw && !saveDng && jpgSaved ->
+                    if (usedLyra) "Lyra RAW Binning saved" else "Saved to Gallery (Lyra fallback)"
+                useLyraRaw && saveDng && jpgSaved ->
+                    if (usedLyra) "Lyra RAW saved; DNG failed" else "JPG saved; DNG failed"
+                useLyraRaw && saveDng && rawSaved -> "DNG saved; photo failed"
+                saveDng && jpgSaved && rawSaved -> "JPG + DNG saved to Gallery"
+                saveDng && jpgSaved -> "JPG saved; DNG failed"
+                saveDng && rawSaved -> "DNG saved; JPG failed"
+                jpgSaved && lyraRawBinningEnabled && !includeRaw -> "Saved to Gallery (RAW unavailable)"
+                jpgSaved && outputFormat.includesRaw && !includeRaw -> "JPG saved (RAW unavailable)"
                 jpgSaved -> "Saved to Gallery"
                 else -> "Could not save photo"
             })
@@ -587,13 +609,45 @@ class CameraManager(
             // CameraX RAW/JPEG requests must finish delivering both buffers before the
             // next hardware request, otherwise rapid shutters can lose a RAW callback.
             val delivery = CaptureOutputCompletion(includeRaw) { onImagesDelivered() }
+            val fallbackCoordinator = if (useLyraRaw) {
+                CaptureFallbackCoordinator<Pair<ImageProxy, CaptureMetadata?>> { (img, _) ->
+                    img.close()
+                }
+            } else {
+                null
+            }
             try {
                 capture.takePicture(
                 captureCallbackExecutor,
                 object : ImageCapture.OnImageCapturedCallback() {
                     override fun onError(exc: ImageCaptureException) {
-                        completion.failPending()
                         delivery.failPending()
+                        if (fallbackCoordinator != null) {
+                            val awaiting = fallbackCoordinator.isAwaitingFallback()
+                            val heldFallback = fallbackCoordinator.onPrimaryFailed()
+                            if (heldFallback != null &&
+                                completion.start(CaptureOutputCompletion.Output.BITMAP)
+                            ) {
+                                completion.failPending()
+                                try {
+                                    captureProcessingExecutor.execute {
+                                        processBitmap(heldFallback.first, heldFallback.second)
+                                    }
+                                } catch (error: RejectedExecutionException) {
+                                    heldFallback.first.close()
+                                    completion.finish(CaptureOutputCompletion.Output.BITMAP, false)
+                                }
+                            } else {
+                                heldFallback?.first?.close()
+                                fallbackCoordinator.cancel()
+                                if (awaiting) {
+                                    completion.finish(CaptureOutputCompletion.Output.BITMAP, false)
+                                }
+                                completion.failPending()
+                            }
+                        } else {
+                            completion.failPending()
+                        }
                         Log.e("CameraManager", "Photo capture failed: ${exc.message}", exc)
                     }
 
@@ -601,6 +655,54 @@ class CameraManager(
                         val output = if (image.format == ImageFormat.RAW_SENSOR) {
                             CaptureOutputCompletion.Output.RAW
                         } else CaptureOutputCompletion.Output.BITMAP
+
+                        if (useLyraRaw) {
+                            delivery.start(output)
+                            delivery.finish(output, true)
+                            if (output == CaptureOutputCompletion.Output.RAW) {
+                                if (!completion.start(CaptureOutputCompletion.Output.BITMAP)) {
+                                    image.close()
+                                    return
+                                }
+                                val startedRawDng = if (saveDng) {
+                                    completion.start(CaptureOutputCompletion.Output.RAW)
+                                } else {
+                                    false
+                                }
+                                val timestamp = image.imageInfo.timestamp
+                                val resultFuture = frameResults.future(timestamp)
+                                try {
+                                    captureProcessingExecutor.execute {
+                                        processLyraRaw(image, timestamp, resultFuture, startedRawDng)
+                                    }
+                                } catch (error: RejectedExecutionException) {
+                                    frameResults.remove(timestamp)
+                                    image.close()
+                                    fallbackCoordinator?.cancel()
+                                    if (startedRawDng) {
+                                        completion.finish(CaptureOutputCompletion.Output.RAW, false)
+                                    }
+                                    completion.finish(CaptureOutputCompletion.Output.BITMAP, false)
+                                }
+                                return
+                            }
+                            val timestamp = image.imageInfo.timestamp
+                            val matchedStillMetadata = synchronized(stillMetadataByTimestamp) {
+                                stillMetadataByTimestamp.remove(timestamp)
+                            }
+                            val metadata = matchedStillMetadata ?: latestStillCaptureMetadata ?: latestCaptureMetadata
+                            val runFallbackNow = fallbackCoordinator!!.onFallbackArrived(image to metadata)
+                            if (runFallbackNow) {
+                                try {
+                                    captureProcessingExecutor.execute { processBitmap(image, metadata) }
+                                } catch (error: RejectedExecutionException) {
+                                    image.close()
+                                    completion.finish(CaptureOutputCompletion.Output.BITMAP, false)
+                                }
+                            }
+                            return
+                        }
+
                         if (!completion.start(output)) {
                             image.close()
                             return
@@ -643,6 +745,124 @@ class CameraManager(
                         } catch (error: RejectedExecutionException) {
                             image.close()
                             completion.finish(output, false)
+                        }
+                    }
+
+                    private fun processLyraRaw(
+                        rawImage: ImageProxy,
+                        timestamp: Long,
+                        resultFuture: java.util.concurrent.CompletableFuture<TotalCaptureResult>,
+                        startedRawDng: Boolean
+                    ) {
+                        val rawClosed = AtomicBoolean(false)
+                        fun closeRawOnce() {
+                            if (rawClosed.compareAndSet(false, true)) {
+                                rawImage.close()
+                            }
+                        }
+
+                        var dngFinished = !startedRawDng
+                        publishCaptureProcessingStatus(
+                            captureProcessingTracker.update(
+                                captureId,
+                                CaptureProcessingStage.PROCESSING
+                            )
+                        )
+                        try {
+                            val captureResult = resultFuture.get(5, TimeUnit.SECONDS)
+                            if (startedRawDng) {
+                                val dngSaved = try {
+                                    rawImageWriter.save(
+                                        captureId,
+                                        rawImage,
+                                        checkNotNull(characteristics),
+                                        captureResult,
+                                        captureStartedAt,
+                                        savedImageRotationDegrees
+                                    )
+                                } catch (error: Exception) {
+                                    Log.e("CameraManager", "DNG save failed alongside Lyra RAW", error)
+                                    false
+                                }
+                                dngFinished = true
+                                completion.finish(CaptureOutputCompletion.Output.RAW, dngSaved)
+                            }
+
+                            val captureMetadata = buildCaptureMetadataFromResult(
+                                result = captureResult,
+                                capturedAtMillis = captureStartedAt,
+                                equivalentFocalLengthMm = focalLength,
+                                fallbackEv = exposureCompensationEv
+                            )
+                            val toneMappingParams = if (wdrEnabled) {
+                                CameraAlgorithmRegistry.toneParameterEstimator.estimate(
+                                    metrics = capturedExposureMetrics,
+                                    appliedWdrBiasEv = capturedWdrBiasEv,
+                                    iso = captureMetadata.iso,
+                                    userEv = capturedUserEv
+                                )
+                            } else {
+                                ToneMappingParams.DEFAULT
+                            }
+
+                            val processedCapture = imageProcessor.processLyraRawBinningCapture(
+                                captureId = captureId,
+                                rawImageProxy = rawImage,
+                                characteristics = checkNotNull(characteristics),
+                                captureResult = captureResult,
+                                strength = lyraRawBinningStrength,
+                                normalizedViewPoints = points,
+                                viewW = viewW,
+                                viewH = viewH,
+                                targetAspectRatio = ratio,
+                                currentLut = lut,
+                                isCropModeOff = isCropModeOff,
+                                focalLength = processingFocalLength,
+                                noCropAspectRatio = noCropAspectRatio,
+                                outputFormat = outputFormat,
+                                jpegQuality = jpegQuality,
+                                captureMetadata = captureMetadata,
+                                savedImageRotationDegrees = savedImageRotationDegrees,
+                                wdrEnabled = wdrEnabled,
+                                toneMappingParams = toneMappingParams,
+                                closeRawAfterUnpack = ::closeRawOnce
+                            )
+                            lyraUsedPrimary.set(true)
+                            fallbackCoordinator!!.onPrimarySucceeded()
+
+                            publishCaptureProcessingStatus(
+                                captureProcessingTracker.update(
+                                    captureId,
+                                    CaptureProcessingStage.SAVING
+                                )
+                            )
+                            try {
+                                captureSaveExecutor.execute {
+                                    val saved = try {
+                                        imageProcessor.saveProcessedImage(processedCapture)
+                                    } catch (error: Exception) {
+                                        Log.e("CameraManager", "Lyra RAW photo save failed", error)
+                                        false
+                                    }
+                                    completion.finish(CaptureOutputCompletion.Output.BITMAP, saved)
+                                }
+                            } catch (error: RejectedExecutionException) {
+                                processedCapture.recycle()
+                                completion.finish(CaptureOutputCompletion.Output.BITMAP, false)
+                                Log.w("CameraManager", "Lyra RAW save rejected during shutdown", error)
+                            }
+                        } catch (error: Throwable) {
+                            Log.w("CameraManager", "Lyra RAW binning failed; falling back to JPEG", error)
+                            if (!dngFinished) {
+                                completion.finish(CaptureOutputCompletion.Output.RAW, false)
+                            }
+                            val heldFallback = fallbackCoordinator!!.onPrimaryFailed()
+                            if (heldFallback != null) {
+                                processBitmap(heldFallback.first, heldFallback.second)
+                            }
+                        } finally {
+                            frameResults.remove(timestamp)
+                            closeRawOnce()
                         }
                     }
 
@@ -739,11 +959,38 @@ class CameraManager(
                 }
             )
             } catch (error: RuntimeException) {
+                fallbackCoordinator?.cancel()
                 completion.failPending()
                 delivery.failPending()
                 Log.e("CameraManager", "Could not submit photo capture", error)
             }
         }
+    }
+
+    private fun buildCaptureMetadataFromResult(
+        result: CaptureResult,
+        capturedAtMillis: Long,
+        equivalentFocalLengthMm: Int,
+        fallbackEv: Float
+    ): CaptureMetadata {
+        val whiteBalanceMode = result.get(CaptureResult.CONTROL_AWB_MODE)
+        val flashState = result.get(CaptureResult.FLASH_STATE)
+        val ev = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)?.let { index ->
+            camera?.cameraInfo?.exposureState?.exposureCompensationStep?.toFloat()?.let { index * it }
+        } ?: fallbackEv
+        return CaptureMetadata(
+            capturedAtMillis = capturedAtMillis,
+            iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
+            exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+            aperture = result.get(CaptureResult.LENS_APERTURE),
+            physicalFocalLengthMm = result.get(CaptureResult.LENS_FOCAL_LENGTH),
+            equivalentFocalLengthMm = equivalentFocalLengthMm,
+            exposureCompensationEv = ev,
+            isAutoWhiteBalance = whiteBalanceMode?.let { it == CaptureResult.CONTROL_AWB_MODE_AUTO },
+            isFlashFired = flashState?.let {
+                it == CaptureResult.FLASH_STATE_FIRED || it == CaptureResult.FLASH_STATE_PARTIAL
+            }
+        )
     }
 
     private fun publishCaptureProcessingStatus(status: CaptureProcessingStatus) {
@@ -1480,7 +1727,7 @@ class CameraManager(
 
 private data class CameraSessionConfig(
     val isXpanMode: Boolean,
-    val includesRaw: Boolean,
+    val needsRaw: Boolean,
     val previewDisplayMode: PreviewDisplayMode,
     val isWdrMode: Boolean,
     val needsNormalAnalysis: Boolean
