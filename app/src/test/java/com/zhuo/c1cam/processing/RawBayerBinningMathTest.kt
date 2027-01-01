@@ -315,6 +315,32 @@ class RawBayerBinningMathTest {
     }
 
     @Test
+    fun paddedStaticTileRoundTripsSmallFramesWithoutDistortion() {
+        val w = 123
+        val h = 97
+        val plane = w * h
+        val chw = FloatArray(4 * plane) { idx -> (idx % 997) / 1000f }
+        val packed = RawBayerBinningMath.PackedRggbFrame(w, h, chw)
+        val tile = RawBayerBinningMath.TileSpec(0, 0, w, h)
+
+        val padded = RawBayerBinningMath.extractPaddedTileChw(packed, tile, 384, 384)
+        assertEquals(4 * 384 * 384, padded.size)
+        // Edge replication fills right & bottom margins identically
+        assertEquals(padded[w - 1], padded[383], 1e-6f)
+        assertEquals(padded[(h - 1) * 384 + (w - 1)], padded[383 * 384 + 383], 1e-6f)
+
+        val paddedFloor = RawBayerBinningMath.computeFloorRgbChw(
+            RawBayerBinningMath.PackedRggbFrame(384, 384, padded)
+        )
+        val cropped = RawBayerBinningMath.cropTileRgbChw(paddedFloor, 384, 384, w, h)
+        val expectedFloor = RawBayerBinningMath.computeFloorRgbChw(packed)
+        assertEquals(expectedFloor.size, cropped.size)
+        for (i in expectedFloor.indices) {
+            assertEquals(expectedFloor[i], cropped[i], 1e-6f)
+        }
+    }
+
+    @Test
     fun lyraBinningStrengthStorageRoundTrips() {
         for (strength in LyraBinningStrength.entries) {
             assertEquals(strength, LyraBinningStrength.fromStorageValue(strength.storageValue))

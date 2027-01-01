@@ -81,6 +81,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 private const val TAP_TO_FOCUS_DURATION_SECONDS = 15L
@@ -209,6 +210,11 @@ class CameraManager(
                     "RAW is not supported by this camera; saving JPG only"
                 }
                 showCaptureResult(reason)
+            }
+            if (useRaw && appSettings.isLyraRawBinningEnabled) {
+                runCatching {
+                    captureProcessingExecutor.execute { imageProcessor.warmUpLyraEngine() }
+                }
             }
             val imageCaptureBuilder = ImageCapture.Builder()
                 .setTargetRotation(targetRotation)
@@ -552,17 +558,29 @@ class CameraManager(
         val saveDng = includeRaw && outputFormat.includesRaw
         val useLyraRaw = includeRaw && lyraRawBinningEnabled
         val lyraUsedPrimary = AtomicBoolean(false)
+        val lyraStatusBadge = AtomicReference<String?>(null)
+        val lyraFallbackReason = AtomicReference<String?>(null)
         val completion = CaptureOutputCompletion(saveDng) { results ->
             captureInFlightLimiter.release()
             publishCaptureProcessingStatus(captureProcessingTracker.complete(captureId))
             val jpgSaved = results[CaptureOutputCompletion.Output.BITMAP] == true
             val rawSaved = results[CaptureOutputCompletion.Output.RAW] == true
             val usedLyra = lyraUsedPrimary.get()
+            val badge = lyraStatusBadge.get()
+            val fbReason = lyraFallbackReason.get()?.let { ": $it" }.orEmpty()
             showCaptureResult(when {
                 useLyraRaw && saveDng && jpgSaved && rawSaved ->
-                    if (usedLyra) "Lyra RAW + DNG saved to Gallery" else "JPG + DNG saved (Lyra fallback)"
+                    if (usedLyra) {
+                        if (badge != null) "Lyra RAW ($badge) + DNG saved" else "Lyra RAW + DNG saved"
+                    } else {
+                        "JPG + DNG saved (Lyra fallback$fbReason)"
+                    }
                 useLyraRaw && !saveDng && jpgSaved ->
-                    if (usedLyra) "Lyra RAW Binning saved" else "Saved to Gallery (Lyra fallback)"
+                    if (usedLyra) {
+                        if (badge != null) "Lyra RAW ($badge) saved" else "Lyra RAW Binning saved"
+                    } else {
+                        "Saved to Gallery (Lyra fallback$fbReason)"
+                    }
                 useLyraRaw && saveDng && jpgSaved ->
                     if (usedLyra) "Lyra RAW saved; DNG failed" else "JPG saved; DNG failed"
                 useLyraRaw && saveDng && rawSaved -> "DNG saved; photo failed"
@@ -827,6 +845,7 @@ class CameraManager(
                                 toneMappingParams = toneMappingParams,
                                 closeRawAfterUnpack = ::closeRawOnce
                             )
+                            lyraStatusBadge.set(processedCapture.statusBadge)
                             lyraUsedPrimary.set(true)
                             fallbackCoordinator!!.onPrimarySucceeded()
 
@@ -852,6 +871,10 @@ class CameraManager(
                                 Log.w("CameraManager", "Lyra RAW save rejected during shutdown", error)
                             }
                         } catch (error: Throwable) {
+                            val shortReason = "${error.javaClass.simpleName}: ${error.message.orEmpty()}"
+                                .trim()
+                                .take(44)
+                            lyraFallbackReason.compareAndSet(null, shortReason)
                             Log.w("CameraManager", "Lyra RAW binning failed; falling back to JPEG", error)
                             if (!dngFinished) {
                                 completion.finish(CaptureOutputCompletion.Output.RAW, false)

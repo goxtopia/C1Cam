@@ -51,8 +51,9 @@ WDR 采用基底层与细节层分解的局部色调映射，并升级为**曝�
 
 ### Lyra RAW 4-in-1 神经网络像素合并（v1.5 升级）
 
-内置轻量级线性 RAW 降噪模型 **ConvNeXt-Lyra v2**（9.45 MB ONNX，端侧 ONNX Runtime 分块无缝推理）：
+内置轻量级线性 RAW 降噪模型 **ConvNeXt-Lyra v2**（9.44 MB 静态 `384×384` FP16 安全 ONNX，接入 16 KB 页对齐的 **ONNX Runtime QNN 1.24.3 + Qualcomm QNN Runtime 2.42.0**）：
 
+- **高通 Hexagon HTP NPU 硬件加速 + 三级自动降级**：优先调用 Snapdragon 8 Gen 1/2/3/Elite 的 **QNN HTP NPU（FP16 + 磁盘上下文缓存）** 整图加速（覆盖三星 Z Fold 6、Sony Xperia 等机型），非高通或异常时自动平滑降级至 XNNPACK SIMD CPU → 纯 CPU EP；全部原生库均满足 Android 15/16/17 16 KB 页对齐规范。
 - **物理地板 + 残差混合**：直接从 Camera2 16-bit Bayer `RAW_SENSOR` 解包线性四合一通道 `[R, G_r, G_b, B]`，以无解马赛克的纯四合一物理地板 `[R, 0.5(G_r+G_b), B]` 为基准叠加模型残差，拒绝塑料涂抹感。
 - **可调强度（含纯物理地板 A/B 对比）**：支持 **100%（Clean）/ 80%（Natural 保留轻微颗粒）/ 60%（Subtle）/ 0%（纯四合一物理地板，关闭 AI）**，可在设置 → `IMAGE PIPELINE` → `Lyra RAW 4-in-1 binning` 开启。
 - **Adobe DNG 1.4 色彩一致管线**：完整读取每帧动态黑电平/白电平、白平衡中性点、双光源色温插值 `ForwardMatrix` / `ColorMatrix`（含 Bradford D50→D65 色适应与 CCM 前高光防洋红裁切）及 `POST_RAW_SENSITIVITY_BOOST`，随后无缝衔接 WDR v2.1、焦段/XPAN 构图、透视复原与 3D LUT；支持与 **JPG + DNG** 同时保存原片 DNG，异常时自动回退至硬件 JPEG 管线。

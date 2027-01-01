@@ -15,11 +15,11 @@ android {
         applicationId = "com.zhuo.c1cam"
         minSdk = 24
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.5.0"
+        versionCode = 8
+        versionName = "1.5.1"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            abiFilters += listOf("arm64-v8a")
         }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -50,6 +50,18 @@ android {
     androidResources {
         noCompress += "onnx"
     }
+    packaging {
+        jniLibs {
+            // Required so Qualcomm Hexagon FastRPC (cdsprpcd) can load extracted *Skel.so
+            // libraries from applicationInfo.nativeLibraryDir via ADSP_LIBRARY_PATH.
+            useLegacyPackaging = true
+            excludes += setOf(
+                "**/libQnnDsp*.so",
+                "**/libQnnGpu.so",
+                "**/libQnnHtpV68*.so"
+            )
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
@@ -75,5 +87,5 @@ dependencies {
     implementation(libs.androidx.camera.view)
     implementation(libs.androidx.camera.extensions)
     implementation(libs.androidx.exifinterface)
-    implementation(libs.onnxruntime.android)
+    implementation(libs.onnxruntime.android.qnn)
 }

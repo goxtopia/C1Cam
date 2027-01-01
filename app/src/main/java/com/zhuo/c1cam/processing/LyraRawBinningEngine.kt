@@ -10,6 +10,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.os.Build
 import android.os.SystemClock
+import android.system.Os
 import android.util.Log
 import androidx.camera.core.ImageProxy
 import java.io.File
@@ -19,32 +20,57 @@ import java.util.Collections
 /**
  * On-device ONNX Runtime inference engine for ConvNeXt-Lyra v2 4-in-1 linear RAW binning.
  *
- * Extracts Camera2 DNG colorimetry (black/white levels, WB neutral point, ForwardMatrix /
- * ColorTransform, post-RAW sensitivity boost), runs seamless tiled ONNX inference on the
- * packed `[4, H/2, W/2]` linear Bayer sensor tensor, blends with the pure 4-in-1 floor by
- * user-selected strength, and develops an honest linear-sRGB -> sRGB `ARGB_8888` Bitmap.
+ * Uses a static `[1, 4, 384, 384]` ONNX graph with a 3-tier execution provider chain:
+ * 1. **Qualcomm Hexagon HTP NPU (QNN EP, FP16 + persistent context cache)**
+ * 2. **XNNPACK SIMD CPU EP**
+ * 3. **Pure ORT CPU EP**
+ *
+ * Any runtime error or non-finite output on QNN HTP automatically degrades to XNNPACK/CPU
+ * without losing the RAW binning shot.
  */
 internal class LyraRawBinningEngine(private val context: Context) {
+
+    enum class Backend(val shortLabel: String, val pathTag: String) {
+        QNN_HTP_NPU("NPU", "npu"),
+        CPU_XNNPACK("XNNPACK", "xnnpack"),
+        CPU("CPU", "cpu"),
+        FLOOR_ONLY("Floor", "floor")
+    }
 
     data class RawDevelopmentResult(
         val bitmap: Bitmap,
         val packedWidth: Int,
         val packedHeight: Int,
         val tileCount: Int,
+        val backend: Backend,
         val unpackMs: Long,
         val inferenceMs: Long,
         val developMs: Long
     )
 
+    private data class LoadedSession(
+        val session: OrtSession,
+        val backend: Backend
+    )
+
     private val sessionLock = Any()
     @Volatile
-    private var ortSession: OrtSession? = null
+    private var loadedSession: LoadedSession? = null
+    @Volatile
+    private var qnnDisabledForProcess = false
 
     /**
-     * Unpacks `rawImage` (caller should close `rawImage` right after this step if desired;
-     * this method unpacks synchronously and does NOT close `rawImage`), runs ConvNeXt-Lyra v2
-     * tiled inference, and develops an sRGB `ARGB_8888` Bitmap.
+     * Pre-initializes (and compiles/caches the QNN HTP context on first run) on a background
+     * worker thread so the first shutter press has minimal latency.
      */
+    fun warmUp() {
+        runCatching {
+            getOrCreateSession()
+        }.onFailure { error ->
+            Log.w(TAG, "Lyra warm-up failed (will retry on capture): ${error.message}", error)
+        }
+    }
+
     fun unpackAndDevelop(
         captureId: Long,
         rawImage: ImageProxy,
@@ -91,12 +117,15 @@ internal class LyraRawBinningEngine(private val context: Context) {
 
         val floorRgb = RawBayerBinningMath.computeFloorRgbChw(packed)
         val tileCount: Int
+        val backendUsed: Backend
         val linearRgb: FloatArray = if (strength.blendWeight <= 0f) {
             tileCount = 0
+            backendUsed = Backend.FLOOR_ONLY
             floorRgb
         } else {
-            val (predRgb, count) = runTiledInference(packed)
+            val (predRgb, count, backend) = runTiledInferenceWithFallback(packed)
             tileCount = count
+            backendUsed = backend
             RawBayerBinningMath.blendResidualWithFloor(floorRgb, predRgb, strength.blendWeight)
         }
         val tInferred = SystemClock.elapsedRealtimeNanos()
@@ -118,9 +147,10 @@ internal class LyraRawBinningEngine(private val context: Context) {
         val developMs = (tDeveloped - tInferred) / 1_000_000L
         Log.i(
             TAG,
-            "capture=$captureId cfa=$cfa packed=${packed.width}x${packed.height} " +
-                "zoom=${"%.2f".format(zoomRatio)} strength=${strength.storageValue} " +
-                "tiles=$tileCount unpackMs=$unpackMs inferMs=$inferenceMs developMs=$developMs " +
+            "capture=$captureId backend=${backendUsed.shortLabel} cfa=$cfa " +
+                "packed=${packed.width}x${packed.height} zoom=${"%.2f".format(zoomRatio)} " +
+                "strength=${strength.storageValue} tiles=$tileCount " +
+                "unpackMs=$unpackMs inferMs=$inferenceMs developMs=$developMs " +
                 "wb=[${"%.2f".format(wbGains[0])},${"%.2f".format(wbGains[1])},${"%.2f".format(wbGains[2])}] " +
                 "postRawGain=${"%.2f".format(postRawGain)}"
         )
@@ -130,59 +160,123 @@ internal class LyraRawBinningEngine(private val context: Context) {
             packedWidth = packed.width,
             packedHeight = packed.height,
             tileCount = tileCount,
+            backend = backendUsed,
             unpackMs = unpackMs,
             inferenceMs = inferenceMs,
             developMs = developMs
         )
     }
 
-    private fun runTiledInference(packed: RawBayerBinningMath.PackedRggbFrame): Pair<FloatArray, Int> {
-        val session = getOrCreateSession()
+    private data class TiledInferenceOutput(
+        val rgbChw: FloatArray,
+        val tileCount: Int,
+        val backend: Backend
+    )
+
+    private fun runTiledInferenceWithFallback(
+        packed: RawBayerBinningMath.PackedRggbFrame
+    ): TiledInferenceOutput {
+        val loaded = getOrCreateSession()
+        return try {
+            runTiledInferenceOnSession(packed, loaded)
+        } catch (error: Throwable) {
+            if (loaded.backend == Backend.QNN_HTP_NPU) {
+                Log.w(TAG, "QNN HTP runtime execution failed; degrading to CPU EP", error)
+                invalidateQnnAndDisable()
+                val cpuSession = getOrCreateSession()
+                runTiledInferenceOnSession(packed, cpuSession)
+            } else {
+                throw error
+            }
+        }
+    }
+
+    private fun runTiledInferenceOnSession(
+        packed: RawBayerBinningMath.PackedRggbFrame,
+        loaded: LoadedSession
+    ): TiledInferenceOutput {
         val env = OrtEnvironment.getEnvironment()
         val tiles = RawBayerBinningMath.buildTilePlan(
             width = packed.width,
             height = packed.height,
-            tileSize = RawBayerBinningMath.DEFAULT_TILE_SIZE,
+            tileSize = STATIC_TILE_SIZE,
             overlap = RawBayerBinningMath.DEFAULT_TILE_OVERLAP
         )
 
-        // Single-tile fast path (no accumulation buffers needed)
         if (tiles.size == 1) {
             val tile = tiles[0]
-            val out = runSingleTile(env, session, packed.chw, tile.width, tile.height)
-            return out to 1
+            val paddedIn = RawBayerBinningMath.extractPaddedTileChw(
+                packed,
+                tile,
+                STATIC_TILE_SIZE,
+                STATIC_TILE_SIZE
+            )
+            val paddedOut = runStaticTile(env, loaded.session, paddedIn)
+            verifyFiniteOutput(paddedOut)
+            val cropped = RawBayerBinningMath.cropTileRgbChw(
+                paddedOut,
+                STATIC_TILE_SIZE,
+                STATIC_TILE_SIZE,
+                tile.width,
+                tile.height
+            )
+            return TiledInferenceOutput(cropped, 1, loaded.backend)
         }
 
         val pixelCount = packed.width * packed.height
         val accumChw = FloatArray(3 * pixelCount)
         val weightMap = FloatArray(pixelCount)
 
-        for (tile in tiles) {
-            val tileInput = RawBayerBinningMath.extractTileChw(packed, tile)
-            val tileOutput = runSingleTile(env, session, tileInput, tile.width, tile.height)
+        for ((index, tile) in tiles.withIndex()) {
+            val paddedIn = RawBayerBinningMath.extractPaddedTileChw(
+                packed,
+                tile,
+                STATIC_TILE_SIZE,
+                STATIC_TILE_SIZE
+            )
+            val paddedOut = runStaticTile(env, loaded.session, paddedIn)
+            if (index == 0) {
+                verifyFiniteOutput(paddedOut)
+            }
+            val croppedOut = RawBayerBinningMath.cropTileRgbChw(
+                paddedOut,
+                STATIC_TILE_SIZE,
+                STATIC_TILE_SIZE,
+                tile.width,
+                tile.height
+            )
             RawBayerBinningMath.accumulateWeightedTile(
                 accumChw = accumChw,
                 weightMap = weightMap,
                 frameWidth = packed.width,
                 frameHeight = packed.height,
                 tile = tile,
-                tileRgbChw = tileOutput,
+                tileRgbChw = croppedOut,
                 overlap = RawBayerBinningMath.DEFAULT_TILE_OVERLAP
             )
         }
         RawBayerBinningMath.normalizeAccumulatedRgbInPlace(accumChw, weightMap, pixelCount)
-        return accumChw to tiles.size
+        return TiledInferenceOutput(accumChw, tiles.size, loaded.backend)
     }
 
-    private fun runSingleTile(
+    private fun verifyFiniteOutput(output: FloatArray) {
+        val step = (output.size / 64).coerceAtLeast(1)
+        var i = 0
+        while (i < output.size) {
+            if (!output[i].isFinite()) {
+                error("Non-finite model output at index $i (${output[i]})")
+            }
+            i += step
+        }
+    }
+
+    private fun runStaticTile(
         env: OrtEnvironment,
         session: OrtSession,
-        chwInput: FloatArray,
-        width: Int,
-        height: Int
+        chwInput384: FloatArray
     ): FloatArray {
-        val shape = longArrayOf(1L, 4L, height.toLong(), width.toLong())
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(chwInput), shape).use { inputTensor ->
+        val shape = longArrayOf(1L, 4L, STATIC_TILE_SIZE.toLong(), STATIC_TILE_SIZE.toLong())
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(chwInput384), shape).use { inputTensor ->
             session.run(Collections.singletonMap(INPUT_NAME, inputTensor)).use { results ->
                 val outTensor = (results.get(OUTPUT_NAME).orElse(null) ?: results[0]) as OnnxTensor
                 val fb = outTensor.floatBuffer
@@ -193,38 +287,210 @@ internal class LyraRawBinningEngine(private val context: Context) {
         }
     }
 
-    private fun getOrCreateSession(): OrtSession {
-        ortSession?.let { return it }
+    private fun getOrCreateSession(): LoadedSession {
+        loadedSession?.let { return it }
         synchronized(sessionLock) {
-            ortSession?.let { return it }
+            loadedSession?.let { return it }
             val modelFile = ensureModelExtracted()
             val env = OrtEnvironment.getEnvironment()
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-            val options = OrtSession.SessionOptions().apply {
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                setIntraOpNumThreads(threads)
-                setInterOpNumThreads(1)
-                runCatching {
-                    addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+
+            // Tier 1: Qualcomm Hexagon HTP NPU (QNN EP FP16)
+            if (!qnnDisabledForProcess) {
+                tryCreateQnnHtpSession(env, modelFile)?.let { qnnLoaded ->
+                    loadedSession = qnnLoaded
+                    return qnnLoaded
                 }
             }
+
+            // Tier 2: XNNPACK SIMD CPU EP
+            tryCreateXnnpackSession(env, modelFile, threads)?.let { xnnLoaded ->
+                loadedSession = xnnLoaded
+                return xnnLoaded
+            }
+
+            // Tier 3: Pure ORT CPU EP (guaranteed fallback)
+            val cpuLoaded = createPureCpuSession(env, modelFile, threads)
+            loadedSession = cpuLoaded
+            return cpuLoaded
+        }
+    }
+
+    private fun tryCreateQnnHtpSession(env: OrtEnvironment, modelFile: File): LoadedSession? {
+        val nativeLibDir = context.applicationInfo.nativeLibraryDir
+        val htpSo = File(nativeLibDir, "libQnnHtp.so")
+        if (!htpSo.exists()) {
+            Log.i(TAG, "libQnnHtp.so not found in $nativeLibDir; skipping QNN HTP NPU")
+            return null
+        }
+        configureAdspLibraryPath(nativeLibDir)
+
+        val ctxFile = qnnContextCacheFile()
+        // Fast path: load pre-compiled HTP context binary wrapper if present
+        if (ctxFile.exists() && ctxFile.length() > 1024L) {
             val started = SystemClock.elapsedRealtimeNanos()
-            val created = try {
+            val cached = runCatching {
+                val options = OrtSession.SessionOptions().apply {
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    setIntraOpNumThreads(2)
+                    setInterOpNumThreads(1)
+                    addQnn(
+                        linkedMapOf(
+                            "backend_path" to htpSo.absolutePath,
+                            "htp_performance_mode" to "burst"
+                        )
+                    )
+                }
+                try {
+                    env.createSession(ctxFile.absolutePath, options)
+                } finally {
+                    options.close()
+                }
+            }
+            cached.getOrNull()?.let { session ->
+                Log.i(
+                    TAG,
+                    "Loaded cached QNN HTP NPU context in ${(SystemClock.elapsedRealtimeNanos() - started) / 1_000_000L} ms"
+                )
+                return LoadedSession(session, Backend.QNN_HTP_NPU)
+            }
+            Log.w(TAG, "Cached QNN context invalid; deleting and recompiling", cached.exceptionOrNull())
+            ctxFile.delete()
+        }
+
+        // Compile ONNX -> QNN HTP FP16 context (cached on disk for future app launches)
+        val started = SystemClock.elapsedRealtimeNanos()
+        val compiled = runCatching {
+            val options = OrtSession.SessionOptions().apply {
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                setIntraOpNumThreads(2)
+                setInterOpNumThreads(1)
+                addConfigEntry("ep.context_enable", "1")
+                addConfigEntry("ep.context_file_path", ctxFile.absolutePath)
+                addQnn(
+                    linkedMapOf(
+                        "backend_path" to htpSo.absolutePath,
+                        "htp_performance_mode" to "burst",
+                        "enable_htp_fp16_precision" to "1",
+                        "htp_graph_finalization_optimization_mode" to "2"
+                    )
+                )
+            }
+            try {
                 env.createSession(modelFile.absolutePath, options)
             } finally {
                 options.close()
             }
-            Log.i(
-                TAG,
-                "Loaded $MODEL_FILENAME (threads=$threads) in ${(SystemClock.elapsedRealtimeNanos() - started) / 1_000_000L} ms"
-            )
-            ortSession = created
-            return created
+        }
+        return compiled.fold(
+            onSuccess = { session ->
+                Log.i(
+                    TAG,
+                    "Compiled QNN HTP NPU (FP16) session in ${(SystemClock.elapsedRealtimeNanos() - started) / 1_000_000L} ms " +
+                        "(cacheBytes=${ctxFile.length()})"
+                )
+                LoadedSession(session, Backend.QNN_HTP_NPU)
+            },
+            onFailure = { error ->
+                ctxFile.delete()
+                Log.w(TAG, "QNN HTP NPU unavailable on this device (${error.message}); falling back to CPU EP")
+                null
+            }
+        )
+    }
+
+    private fun tryCreateXnnpackSession(
+        env: OrtEnvironment,
+        modelFile: File,
+        threads: Int
+    ): LoadedSession? {
+        val started = SystemClock.elapsedRealtimeNanos()
+        val created = runCatching {
+            val options = OrtSession.SessionOptions().apply {
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                setIntraOpNumThreads(threads)
+                setInterOpNumThreads(1)
+                addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+            }
+            try {
+                env.createSession(modelFile.absolutePath, options)
+            } finally {
+                options.close()
+            }
+        }
+        return created.fold(
+            onSuccess = { session ->
+                Log.i(
+                    TAG,
+                    "Loaded XNNPACK CPU session (threads=$threads) in ${(SystemClock.elapsedRealtimeNanos() - started) / 1_000_000L} ms"
+                )
+                LoadedSession(session, Backend.CPU_XNNPACK)
+            },
+            onFailure = { error ->
+                Log.w(TAG, "XNNPACK EP failed (${error.message}); falling back to pure CPU EP")
+                null
+            }
+        )
+    }
+
+    private fun createPureCpuSession(
+        env: OrtEnvironment,
+        modelFile: File,
+        threads: Int
+    ): LoadedSession {
+        val started = SystemClock.elapsedRealtimeNanos()
+        val options = OrtSession.SessionOptions().apply {
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setIntraOpNumThreads(threads)
+            setInterOpNumThreads(1)
+        }
+        val session = try {
+            env.createSession(modelFile.absolutePath, options)
+        } finally {
+            options.close()
+        }
+        Log.i(
+            TAG,
+            "Loaded pure ORT CPU session (threads=$threads) in ${(SystemClock.elapsedRealtimeNanos() - started) / 1_000_000L} ms"
+        )
+        return LoadedSession(session, Backend.CPU)
+    }
+
+    private fun configureAdspLibraryPath(nativeLibDir: String) {
+        runCatching {
+            val existing = Os.getenv("ADSP_LIBRARY_PATH").orEmpty()
+            val adspPath = buildString {
+                append(nativeLibDir)
+                append(";/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp")
+                if (existing.isNotBlank() && !existing.contains(nativeLibDir)) {
+                    append(';')
+                    append(existing)
+                }
+            }
+            Os.setenv("ADSP_LIBRARY_PATH", adspPath, true)
+            Os.setenv("LD_LIBRARY_PATH", nativeLibDir, false)
+        }.onFailure { error ->
+            Log.w(TAG, "Could not set ADSP_LIBRARY_PATH: ${error.message}")
         }
     }
 
+    private fun invalidateQnnAndDisable() {
+        synchronized(sessionLock) {
+            qnnDisabledForProcess = true
+            runCatching { loadedSession?.session?.close() }
+            loadedSession = null
+            runCatching { qnnContextCacheFile().delete() }
+        }
+    }
+
+    private fun modelsCacheDir(): File =
+        File(context.cacheDir, "models").apply { if (!exists()) mkdirs() }
+
+    private fun qnnContextCacheFile(): File =
+        File(modelsCacheDir(), QNN_CONTEXT_CACHE_FILENAME)
+
     private fun ensureModelExtracted(): File {
-        val dir = File(context.cacheDir, "models").apply { if (!exists()) mkdirs() }
+        val dir = modelsCacheDir()
         val target = File(dir, MODEL_FILENAME)
         if (target.exists() && target.length() == EXPECTED_MODEL_BYTES) {
             return target
@@ -240,13 +506,15 @@ internal class LyraRawBinningEngine(private val context: Context) {
             tmp.copyTo(target, overwrite = true)
             tmp.delete()
         }
+        // Invalidate stale QNN cache whenever the underlying ONNX asset changes
+        qnnContextCacheFile().delete()
         return target
     }
 
     fun close() {
         synchronized(sessionLock) {
-            runCatching { ortSession?.close() }
-            ortSession = null
+            runCatching { loadedSession?.session?.close() }
+            loadedSession = null
         }
     }
 
@@ -373,9 +641,11 @@ internal class LyraRawBinningEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "LyraRawBinning"
-        private const val MODEL_FILENAME = "convnext_lyra_binning_v2.onnx"
+        private const val STATIC_TILE_SIZE = RawBayerBinningMath.DEFAULT_TILE_SIZE
+        private const val MODEL_FILENAME = "convnext_lyra_binning_v2_384.onnx"
         private const val MODEL_ASSET_PATH = "models/$MODEL_FILENAME"
-        private const val EXPECTED_MODEL_BYTES = 9_448_704L
+        private const val EXPECTED_MODEL_BYTES = 9_444_124L
+        private const val QNN_CONTEXT_CACHE_FILENAME = "convnext_lyra_v2_384_qnn_htp_ctx_v1.onnx"
         private const val INPUT_NAME = "rggb_linear"
         private const val OUTPUT_NAME = "binning_rgb_linear"
     }

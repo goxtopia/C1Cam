@@ -37,7 +37,8 @@ class ImageProcessor(private val context: Context) {
         internal val metadata: CaptureMetadata,
         internal val processingPath: String,
         internal val processingStartedNanos: Long,
-        internal val pixelsReadyNanos: Long
+        internal val pixelsReadyNanos: Long,
+        internal val statusBadge: String? = null
     ) {
         fun recycle() {
             if (!bitmap.isRecycled) bitmap.recycle()
@@ -57,6 +58,10 @@ class ImageProcessor(private val context: Context) {
     private val matrix = Matrix()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { isFilterBitmap = true }
     private val lyraRawBinningEngine = LyraRawBinningEngine(context)
+
+    fun warmUpLyraEngine() {
+        lyraRawBinningEngine.warmUp()
+    }
 
     fun processLyraRawBinningCapture(
         captureId: Long,
@@ -159,7 +164,17 @@ class ImageProcessor(private val context: Context) {
             workingBitmap = finalBitmap
 
             val pixelsReadyNanos = SystemClock.elapsedRealtimeNanos()
-            val pathTag = "lyra_raw_v2_${strength.storageValue}"
+            val pathTag = "lyra_raw_v2_${developed.backend.pathTag}_${strength.storageValue}"
+            val badge = if (developed.backend == LyraRawBinningEngine.Backend.FLOOR_ONLY) {
+                "0% Floor"
+            } else {
+                String.format(
+                    Locale.US,
+                    "%s · %.1fs",
+                    developed.backend.shortLabel,
+                    developed.inferenceMs / 1000.0
+                )
+            }
             Log.i(
                 CAPTURE_PERF_TAG,
                 "capture=$captureId stage=lyra_raw_complete path=$pathTag " +
@@ -176,7 +191,8 @@ class ImageProcessor(private val context: Context) {
                 metadata = captureMetadata,
                 processingPath = pathTag,
                 processingStartedNanos = processingStartedNanos,
-                pixelsReadyNanos = pixelsReadyNanos
+                pixelsReadyNanos = pixelsReadyNanos,
+                statusBadge = badge
             )
         } catch (error: Throwable) {
             if (!workingBitmap.isRecycled) workingBitmap.recycle()

@@ -390,6 +390,78 @@ object RawBayerBinningMath {
     }
 
     /**
+     * Extracts a tile into a fixed `[4, targetHeight, targetWidth]` buffer (for static-shape
+     * NPU execution such as Qualcomm QNN HTP), edge-replicating if the tile is smaller than
+     * the static model dimensions.
+     */
+    fun extractPaddedTileChw(
+        frame: PackedRggbFrame,
+        tile: TileSpec,
+        targetWidth: Int = DEFAULT_TILE_SIZE,
+        targetHeight: Int = DEFAULT_TILE_SIZE
+    ): FloatArray {
+        if (tile.width == targetWidth && tile.height == targetHeight) {
+            return extractTileChw(frame, tile)
+        }
+        require(tile.width <= targetWidth && tile.height <= targetHeight) {
+            "Tile ${tile.width}x${tile.height} exceeds static target ${targetWidth}x$targetHeight"
+        }
+        val srcW = frame.width
+        val srcPlane = srcW * frame.height
+        val dstPlane = targetWidth * targetHeight
+        val out = FloatArray(4 * dstPlane)
+        val src = frame.chw
+        val maxLocalX = tile.width - 1
+        val maxLocalY = tile.height - 1
+
+        for (c in 0 until 4) {
+            val srcC = c * srcPlane
+            val dstC = c * dstPlane
+            for (y in 0 until targetHeight) {
+                val sy = tile.y0 + min(y, maxLocalY)
+                val srcRowBase = srcC + sy * srcW + tile.x0
+                val dstRowBase = dstC + y * targetWidth
+                System.arraycopy(src, srcRowBase, out, dstRowBase, tile.width)
+                if (tile.width < targetWidth) {
+                    val edgeVal = src[srcRowBase + maxLocalX]
+                    for (x in tile.width until targetWidth) {
+                        out[dstRowBase + x] = edgeVal
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /** Crops a static `[3, paddedHeight, paddedWidth]` RGB tile back to `[3, outHeight, outWidth]`. */
+    fun cropTileRgbChw(
+        paddedRgbChw: FloatArray,
+        paddedWidth: Int,
+        paddedHeight: Int,
+        outWidth: Int,
+        outHeight: Int
+    ): FloatArray {
+        if (paddedWidth == outWidth && paddedHeight == outHeight) return paddedRgbChw
+        val srcPlane = paddedWidth * paddedHeight
+        val dstPlane = outWidth * outHeight
+        val out = FloatArray(3 * dstPlane)
+        for (c in 0 until 3) {
+            val srcC = c * srcPlane
+            val dstC = c * dstPlane
+            for (y in 0 until outHeight) {
+                System.arraycopy(
+                    paddedRgbChw,
+                    srcC + y * paddedWidth,
+                    out,
+                    dstC + y * outWidth,
+                    outWidth
+                )
+            }
+        }
+        return out
+    }
+
+    /**
      * Smooth raised-cosine ramp along interior overlapping edges so tiled outputs blend
      * without seams while outer image boundaries stay at full weight `1.0`.
      */
