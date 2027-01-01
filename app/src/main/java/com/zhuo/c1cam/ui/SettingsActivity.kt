@@ -7,6 +7,7 @@ import com.zhuo.c1cam.processing.ChromaDenoiseMode
 import com.zhuo.c1cam.processing.HighIsoPixelBinning
 import com.zhuo.c1cam.processing.LutUtils
 import com.zhuo.c1cam.processing.LyraBinningStrength
+import com.zhuo.c1cam.processing.LyraLumaRetention
 import com.zhuo.c1cam.processing.PixelBinningMode
 import com.zhuo.c1cam.processing.ToneMapPreset
 import com.zhuo.c1cam.settings.AppSettings
@@ -55,6 +56,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var jpegQualityValue: TextView
     private lateinit var chromaDenoiseValue: TextView
     private lateinit var lyraRawBinningStrengthValue: TextView
+    private lateinit var lyraLumaRetentionValue: TextView
     private lateinit var pixelBinningModeValue: TextView
     private lateinit var pixelBinningThresholdValue: TextView
     private lateinit var inactivityTimeoutValue: TextView
@@ -100,6 +102,7 @@ class SettingsActivity : AppCompatActivity() {
         jpegQualityValue = findViewById(R.id.jpeg_quality_value)
         chromaDenoiseValue = findViewById(R.id.chroma_denoise_value)
         lyraRawBinningStrengthValue = findViewById(R.id.lyra_raw_binning_strength_value)
+        lyraLumaRetentionValue = findViewById(R.id.lyra_luma_retention_value)
         pixelBinningModeValue = findViewById(R.id.pixel_binning_mode_value)
         pixelBinningThresholdValue = findViewById(R.id.pixel_binning_threshold_value)
         inactivityTimeoutValue = findViewById(R.id.inactivity_timeout_value)
@@ -141,6 +144,9 @@ class SettingsActivity : AppCompatActivity() {
         }
         findViewById<View>(R.id.lyra_raw_binning_strength_row).setOnClickListener {
             openSelectionPage(SelectionMode.LYRA_RAW_BINNING_STRENGTH)
+        }
+        findViewById<View>(R.id.lyra_luma_retention_row).setOnClickListener {
+            openSelectionPage(SelectionMode.LYRA_LUMA_RETENTION)
         }
         findViewById<View>(R.id.pixel_binning_mode_row).setOnClickListener {
             openSelectionPage(SelectionMode.PIXEL_BINNING_MODE)
@@ -255,6 +261,7 @@ class SettingsActivity : AppCompatActivity() {
             SelectionMode.JPEG_QUALITY -> jpegQualityChoices()
             SelectionMode.CHROMA_DENOISE -> chromaDenoiseChoices()
             SelectionMode.LYRA_RAW_BINNING_STRENGTH -> lyraRawBinningStrengthChoices()
+            SelectionMode.LYRA_LUMA_RETENTION -> lyraLumaRetentionChoices()
             SelectionMode.PIXEL_BINNING_MODE -> pixelBinningModeChoices()
             SelectionMode.PIXEL_BINNING_THRESHOLD -> pixelBinningThresholdChoices()
             SelectionMode.INACTIVITY_TIMEOUT -> inactivityTimeoutChoices()
@@ -273,6 +280,7 @@ class SettingsActivity : AppCompatActivity() {
             SelectionMode.JPEG_QUALITY -> "JPEG quality"
             SelectionMode.CHROMA_DENOISE -> "Chroma noise reduction"
             SelectionMode.LYRA_RAW_BINNING_STRENGTH -> "Lyra binning strength"
+            SelectionMode.LYRA_LUMA_RETENTION -> "Luma detail retention"
             SelectionMode.PIXEL_BINNING_MODE -> "Pixel binning mode"
             SelectionMode.PIXEL_BINNING_THRESHOLD -> "High ISO threshold"
             SelectionMode.INACTIVITY_TIMEOUT -> "Auto-exit timeout"
@@ -290,7 +298,9 @@ class SettingsActivity : AppCompatActivity() {
             SelectionMode.JPEG_QUALITY -> "Higher quality produces larger JPEG files and takes longer to encode."
             SelectionMode.CHROMA_DENOISE -> "Auto selects strength from the ISO recorded for each capture."
             SelectionMode.LYRA_RAW_BINNING_STRENGTH ->
-                "Blends ConvNeXt-Lyra v2 residual with the pure 4-in-1 linear RAW floor (0% disables AI)."
+                "Blends Lyra v3 Hybrid-DiT residual with the pure 4-in-1 linear RAW floor (0% disables AI)."
+            SelectionMode.LYRA_LUMA_RETENTION ->
+                "Restores original RAW Y-channel texture & monochrome grain while keeping 100% of Hybrid-DiT chroma denoising."
             SelectionMode.PIXEL_BINNING_MODE ->
                 "Each output pixel is the exact average of a 2×2 or 4×4 source block."
             SelectionMode.PIXEL_BINNING_THRESHOLD ->
@@ -368,6 +378,10 @@ class SettingsActivity : AppCompatActivity() {
 
             SelectionMode.LYRA_RAW_BINNING_STRENGTH -> {
                 appSettings.lyraRawBinningStrength = choice.lyraBinningStrength ?: return
+            }
+
+            SelectionMode.LYRA_LUMA_RETENTION -> {
+                appSettings.lyraLumaRetention = choice.lyraLumaRetention ?: return
             }
 
             SelectionMode.PIXEL_BINNING_MODE -> {
@@ -616,6 +630,16 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    private fun lyraLumaRetentionChoices(): List<Choice> {
+        return LyraLumaRetention.entries.map { retention ->
+            Choice(
+                label = retention.choiceLabel,
+                lyraLumaRetention = retention,
+                selected = appSettings.lyraLumaRetention == retention
+            )
+        }
+    }
+
     private fun pixelBinningModeChoices(): List<Choice> {
         return PixelBinningMode.entries.map { mode ->
             Choice(
@@ -710,6 +734,7 @@ class SettingsActivity : AppCompatActivity() {
         jpegQualityValue.text = appSettings.jpegQuality.toString()
         chromaDenoiseValue.text = appSettings.chromaDenoiseMode.displayName
         lyraRawBinningStrengthValue.text = appSettings.lyraRawBinningStrength.displayName
+        lyraLumaRetentionValue.text = appSettings.lyraLumaRetention.displayName
         pixelBinningModeValue.text = appSettings.highIsoPixelBinningMode.displayName
         pixelBinningThresholdValue.text = "ISO > ${appSettings.highIsoPixelBinningThreshold}"
         inactivityTimeoutValue.text = InactivityTimeout.label(
@@ -908,6 +933,7 @@ class SettingsActivity : AppCompatActivity() {
         JPEG_QUALITY,
         CHROMA_DENOISE,
         LYRA_RAW_BINNING_STRENGTH,
+        LYRA_LUMA_RETENTION,
         PIXEL_BINNING_MODE,
         PIXEL_BINNING_THRESHOLD,
         INACTIVITY_TIMEOUT,
@@ -925,6 +951,7 @@ class SettingsActivity : AppCompatActivity() {
         val toneMapPreset: ToneMapPreset? = null,
         val chromaDenoiseMode: ChromaDenoiseMode? = null,
         val lyraBinningStrength: LyraBinningStrength? = null,
+        val lyraLumaRetention: LyraLumaRetention? = null,
         val pixelBinningMode: PixelBinningMode? = null,
         val xpanUiLayout: XpanUiLayout? = null,
         val xpanInstrumentTheme: XpanInstrumentTheme? = null,

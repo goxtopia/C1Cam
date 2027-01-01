@@ -6,6 +6,7 @@ import com.zhuo.c1cam.capture.JpegQuality
 import com.zhuo.c1cam.processing.ChromaDenoiseMode
 import com.zhuo.c1cam.processing.HighIsoPixelBinning
 import com.zhuo.c1cam.processing.LyraBinningStrength
+import com.zhuo.c1cam.processing.LyraLumaRetention
 import com.zhuo.c1cam.processing.PixelBinningMode
 import com.zhuo.c1cam.processing.ToneMapPreset
 import com.zhuo.c1cam.xpan.XpanInstrumentTheme
@@ -36,6 +37,7 @@ class AppSettings(private val context: Context) {
     var highIsoPixelBinningThreshold: Int = HighIsoPixelBinning.DEFAULT_ISO_THRESHOLD
     var isLyraRawBinningEnabled = false
     var lyraRawBinningStrength: LyraBinningStrength = LyraBinningStrength.DEFAULT
+    var lyraLumaRetention: LyraLumaRetention = LyraLumaRetention.DEFAULT
     var isCropModeOff = false
     // Keep the preference key: existing WDR users now receive local base/detail mapping.
     var isWdrMode = false
@@ -91,6 +93,9 @@ class AppSettings(private val context: Context) {
         isLyraRawBinningEnabled = prefs.getBoolean(KEY_LYRA_RAW_BINNING_ENABLED, false)
         lyraRawBinningStrength = LyraBinningStrength.fromStorageValue(
             prefs.getString(KEY_LYRA_RAW_BINNING_STRENGTH, null)
+        )
+        lyraLumaRetention = LyraLumaRetention.fromStorageValue(
+            prefs.getString(KEY_LYRA_LUMA_RETENTION, null)
         )
         isCropModeOff = prefs.getBoolean(KEY_CROP_MODE_OFF, false)
         isWdrMode = prefs.getBoolean(KEY_WDR_MODE, false)
@@ -161,6 +166,7 @@ class AppSettings(private val context: Context) {
         editor.putInt(KEY_HIGH_ISO_BINNING_THRESHOLD, highIsoPixelBinningThreshold)
         editor.putBoolean(KEY_LYRA_RAW_BINNING_ENABLED, isLyraRawBinningEnabled)
         editor.putString(KEY_LYRA_RAW_BINNING_STRENGTH, lyraRawBinningStrength.storageValue)
+        editor.putString(KEY_LYRA_LUMA_RETENTION, lyraLumaRetention.storageValue)
         editor.putBoolean(KEY_CROP_MODE_OFF, isCropModeOff)
         editor.putBoolean(KEY_WDR_MODE, isWdrMode)
         editor.putBoolean(KEY_ADAPTIVE_WDR_METERING, isAdaptiveWdrMeteringEnabled)
@@ -211,6 +217,7 @@ class AppSettings(private val context: Context) {
         private const val KEY_HIGH_ISO_BINNING_THRESHOLD = "high_iso_binning_threshold"
         private const val KEY_LYRA_RAW_BINNING_ENABLED = "lyra_raw_binning_enabled"
         private const val KEY_LYRA_RAW_BINNING_STRENGTH = "lyra_raw_binning_strength"
+        private const val KEY_LYRA_LUMA_RETENTION = "lyra_luma_retention"
         private const val KEY_CROP_MODE_OFF = "crop_mode_off"
         private const val KEY_WDR_MODE = "wdr_mode"
         private const val KEY_ADAPTIVE_WDR_METERING = "adaptive_wdr_metering"

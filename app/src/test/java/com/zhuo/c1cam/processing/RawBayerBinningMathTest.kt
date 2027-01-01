@@ -352,4 +352,116 @@ class RawBayerBinningMathTest {
         assertEquals(LyraBinningStrength.DEFAULT, LyraBinningStrength.fromStorageValue("unknown"))
         assertEquals(LyraBinningStrength.DEFAULT, LyraBinningStrength.fromStorageValue(null))
     }
+
+    @Test
+    fun lyraV3SigmaNormEncodingAndPhysicsAndBlindMapsWorkCleanly() {
+        // Monotonic log spacing matching Python encode_sigma_norm exactly
+        assertEquals(0f, RawBayerBinningMath.encodeSigmaNorm(0f), 1e-6f)
+        assertEquals(0f, RawBayerBinningMath.encodeSigmaNorm(-0.1f), 1e-6f)
+        val iso50 = RawBayerBinningMath.encodeSigmaNorm(0.0005f)
+        val iso3200 = RawBayerBinningMath.encodeSigmaNorm(0.018f)
+        val iso25600 = RawBayerBinningMath.encodeSigmaNorm(0.15f)
+        assertTrue("ISO 50 ~0.016, got $iso50", iso50 in 0.014f..0.019f)
+        assertTrue("ISO 3200 ~0.343, got $iso3200", iso3200 in 0.33f..0.36f)
+        assertTrue("ISO 25600 ~0.924, got $iso25600", iso25600 in 0.90f..0.95f)
+        assertEquals(1.5f, RawBayerBinningMath.encodeSigmaNorm(50f), 1e-6f)
+
+        // Synthetic 64x48 Bayer frame with dark left half + bright right half + Gr/Gb noise
+        val w = 64
+        val h = 48
+        val n = w * h
+        val chw = FloatArray(4 * n)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                val base = if (x < w / 2) 0.01f else 0.50f
+                val delta = if ((x + y) % 2 == 0) 0.015f else -0.015f
+                chw[i] = base
+                chw[n + i] = base + delta
+                chw[2 * n + i] = base - delta
+                chw[3 * n + i] = base
+            }
+        }
+        val frame = RawBayerBinningMath.PackedRggbFrame(w, h, chw)
+
+        // 1. Physics NoiseProfile with non-zero (S, O) -> bright half has strictly higher sigma_norm
+        val physMap = RawBayerBinningMath.computeSigmaNormMap(
+            frame,
+            RawBayerBinningMath.SensorNoiseProfile(s = 0.01f, o = 1e-4f)
+        )
+        assertEquals(n, physMap.size)
+        val darkCenter = physMap[(h / 2) * w + (w / 4)]
+        val brightCenter = physMap[(h / 2) * w + (3 * w / 4)]
+        assertTrue("Bright shot noise ($brightCenter) should exceed dark ($darkCenter)", brightCenter > darkCenter)
+
+        // 2. Samsung Fold 6 case: S > 0, O == 0 -> dark shadow still protected by read-noise floor > 0
+        val fold6Map = RawBayerBinningMath.computeSigmaNormMap(
+            frame,
+            RawBayerBinningMath.SensorNoiseProfile(s = 9.744e-3f, o = 0f)
+        )
+        val darkFold6 = fold6Map[(h / 2) * w + (w / 4)]
+        assertTrue("Dark shadow under O=0 should remain > 0.15, got $darkFold6", darkFold6 > 0.15f)
+
+        // 3. Blind Bayer fallback (noiseProfile == null) -> recovers noise std accurately
+        val blindMap = RawBayerBinningMath.computeSigmaNormMap(frame, null)
+        assertTrue("Blind Bayer sigma_norm should be positive", blindMap[(h / 2) * w + (w / 2)] > 0.25f)
+
+        // 4. 5-channel padded tile extraction matches RGGB + sigma_norm exactly
+        val tile = RawBayerBinningMath.TileSpec(0, 0, w, h)
+        val padded5 = RawBayerBinningMath.extractPaddedTile5Chw(frame, physMap, tile, 528, 528)
+        assertEquals(5 * 528 * 528, padded5.size)
+        val sigPlaneOffset = 4 * 528 * 528
+        assertEquals(physMap[0], padded5[sigPlaneOffset], 1e-6f)
+        assertEquals(physMap[w - 1], padded5[sigPlaneOffset + 527], 1e-6f)
+    }
+
+    @Test
+    fun lumaDetailRetentionRestoresYWithoutLeakingChromaNoise() {
+        // 2 pixels: pixel 0 is bright midtone with heavy chroma+luma noise in floor;
+        // pixel 1 is pitch-black shadow with read-noise spike in floor.
+        val wb = floatArrayOf(2.0f, 1.0f, 1.6f)
+        val denoised = floatArrayOf(
+            0.20f, 0.001f, // R pre-WB -> WB [0.40, 0.002]
+            0.35f, 0.002f, // G pre-WB -> WB [0.35, 0.002]
+            0.15f, 0.001f  // B pre-WB -> WB [0.24, 0.0016]
+        )
+        val floor = floatArrayOf(
+            0.30f, 0.015f, // heavy R chroma + luma spike
+            0.40f, 0.010f,
+            0.10f, 0.025f  // heavy B chroma spike
+        )
+
+        // 0% -> exact identity
+        val r0 = RawBayerBinningMath.blendLumaDetailWithFloor(floor, denoised, wb, 0f)
+        for (i in denoised.indices) assertEquals(denoised[i], r0[i], 1e-6f)
+
+        // 30% -> chroma differences (R_wb - G_wb) and (B_wb - G_wb) remain 100% invariant (0% chroma leak!)
+        val r30 = RawBayerBinningMath.blendLumaDetailWithFloor(floor, denoised, wb, 0.30f)
+        for (p in 0 until 2) {
+            val dRgBefore = denoised[p] * wb[0] - denoised[2 + p] * wb[1]
+            val dBgBefore = denoised[4 + p] * wb[2] - denoised[2 + p] * wb[1]
+            val dRgAfter = r30[p] * wb[0] - r30[2 + p] * wb[1]
+            val dBgAfter = r30[4 + p] * wb[2] - r30[2 + p] * wb[1]
+            assertEquals("Zero R-G chroma leakage", dRgBefore, dRgAfter, 1e-5f)
+            assertEquals("Zero B-G chroma leakage", dBgBefore, dBgAfter, 1e-5f)
+        }
+
+        // Midtone pixel 0 recovers luma smoothly toward floor, while pitch-black pixel 1 is softly tapered!
+        val yD0 = 0.2126f * denoised[0] * wb[0] + 0.7152f * denoised[2] * wb[1] + 0.0722f * denoised[4] * wb[2]
+        val yF0 = 0.2126f * floor[0] * wb[0] + 0.7152f * floor[2] * wb[1] + 0.0722f * floor[4] * wb[2]
+        val yOut0 = 0.2126f * r30[0] * wb[0] + 0.7152f * r30[2] * wb[1] + 0.0722f * r30[4] * wb[2]
+        val fracMid = (yOut0 - yD0) / (yF0 - yD0)
+        assertTrue("Midtone should retain ~29% luma, got $fracMid", fracMid in 0.27f..0.31f)
+
+        val yD1 = 0.2126f * denoised[1] * wb[0] + 0.7152f * denoised[3] * wb[1] + 0.0722f * denoised[5] * wb[2]
+        val yF1 = 0.2126f * floor[1] * wb[0] + 0.7152f * floor[3] * wb[1] + 0.0722f * floor[5] * wb[2]
+        val yOut1 = 0.2126f * r30[1] * wb[0] + 0.7152f * r30[3] * wb[1] + 0.0722f * r30[5] * wb[2]
+        val fracDark = (yOut1 - yD1) / (yF1 - yD1)
+        assertTrue("Pitch-black shadow should softly taper (<0.10), got $fracDark", fracDark in 0.01f..0.10f)
+
+        for (ret in LyraLumaRetention.entries) {
+            assertEquals(ret, LyraLumaRetention.fromStorageValue(ret.storageValue))
+        }
+        assertEquals(LyraLumaRetention.DEFAULT, LyraLumaRetention.fromStorageValue("bad"))
+    }
 }

@@ -49,13 +49,15 @@ WDR 采用基底层与细节层分解的局部色调映射，并升级为**曝�
 
 算法参考：[Durand 与 Dorsey 的双边滤波 HDR 色调映射](https://people.csail.mit.edu/fredo/PUBLI/Siggraph2002/)。
 
-### Lyra RAW 4-in-1 神经网络像素合并（v1.6 NPU 直连升级）
+### Lyra v3 Hybrid-DiT 4-in-1 神经网络像素合并（v1.7 无损 FP16 NPU + 亮度细节保留升级）
 
-内置轻量级线性 RAW 降噪模型 **ConvNeXt-Lyra v2**（246 节点融合图 + `528×528` 静态 12 块分块），原生直连 **Qualcomm QAIRT 2.53 `W8A16` 离线编译 Hexagon HTP 上下文二进制**：
+内置轻量级线性 RAW 降噪模型 **Lyra v3 Hybrid-DiT**（3.07M 参数，4 尺度局部卷积 + Global MDTA 通道注意力 + 6×6 Window/Shifted-Window 空间 DiT + `AdaLN-Zero` 噪声调制，`528×528` 静态 12 块分块），引入真实物理 **5 通道输入 `[R, G_r, G_b, B, sigma_norm]`** 并原生直连 **Qualcomm QAIRT 2.53 无损原生 `FP16` Hexagon HTP NPU**：
 
-- **极速 NPU 直驱（`~0.9s` 跑完 12MP 全图 / 相比 CPU 提速 87×）**：通过自研 16 KB 页对齐 C++ JNI 引擎（`liblyra_qnn.so`）直接加载 `v75`（骁龙 8 Gen 3，Z Fold 6 / Xperia 1 VI）、`v73`（骁龙 8 Gen 2，Xperia 1 V）、`v79`（骁龙 8 Elite）离线 `O=3` `W8A16` 上下文 `.bin`（Fold 6 真片实测单块 `75.4 ms`、与 FP32 线性 PSNR 高达 `86.83 dB`、定点 INT16 永不 NaN 溢出），拍摄瞬间自动拉起 HTP Burst 频点、拍完立即回落省电；非高通机型自动回退至 ONNX Runtime XNNPACK / CPU。
-- **物理地板 + 残差混合**：直接从 Camera2 16-bit Bayer `RAW_SENSOR` 解包线性四合一通道 `[R, G_r, G_b, B]`，以无解马赛克的纯四合一物理地板 `[R, 0.5(G_r+G_b), B]` 为基准叠加模型残差，拒绝塑料涂抹感。
-- **可调强度（含纯物理地板 A/B 对比）**：支持 **100%（Clean）/ 80%（Natural 保留轻微颗粒）/ 60%（Subtle）/ 0%（纯四合一物理地板，关闭 AI）**，可在设置 → `IMAGE PIPELINE` → `Lyra RAW 4-in-1 binning` 开启。
+- **无损 FP16 NPU 直驱（`~1.31s` 跑完 12MP 全图 / `87.57 dB` 数学无损）**：通过自研 16 KB 页对齐 C++ JNI 引擎（`liblyra_qnn.so`）直接加载 `v75`（骁龙 8 Gen 3，Z Fold 6 / Xperia 1 VI）、`v73`（骁龙 8 Gen 2，Xperia 1 V）、`v79`（骁龙 8 Elite）离线 `O=3` 原生 `FP16` 上下文 `.bin`（骁龙 8 Gen 3 实测单块 `109.2 ms`、与 FP32 线性 PSNR 高达 `87.57 dB`、`0` 暗部偏色、`0` NaN 溢出），拍摄瞬间自动拉起 HTP Burst 频点、拍完立即回落省电；非高通机型自动回退至 ONNX Runtime XNNPACK / CPU。
+- **真实物理噪声感知 + DiT 大局观（干碎涂抹感）**：实时读取每帧 Camera2 `SENSOR_NOISE_PROFILE`（含三星 Fold 6 等 `O=0` 机型暗部读出噪声底保护与盲估回退），让全局/窗口 DiT 在保持物理纹理与高频锐度的同时抹平中高 ISO 与极暗大色块彩噪（SIDD-CC 928 块基准 `+13.06 dB` sRGB / `51.52 dB` 线性）。
+- **双滑块质感控制（整体强度 + 独立 Y 通道细节保留）**：
+  - `Lyra RAW 4-in-1 binning`：支持 **100%（Clean）/ 80%（Natural）/ 60%（Subtle）/ 0%（纯四合一物理地板，关闭 AI）**。
+  - `Luma detail retention`（新）：仅将白平衡中性亮度通道（Rec.709 `Y`）的高频微纹理/单色颗粒从物理地板按 **0%（Clean，默认）/ 15%（Subtle）/ 30%（Natural）/ 50%（Film grain）** 叠回降噪结果，**色度完全保持 100% 纯净零彩噪回渗**，并在极黑暗部平滑衰减。
 - **Adobe DNG 1.4 色彩一致管线**：完整读取每帧动态黑电平/白电平、白平衡中性点、双光源色温插值 `ForwardMatrix` / `ColorMatrix`（含 Bradford D50→D65 色适应与 CCM 前高光防洋红裁切）及 `POST_RAW_SENSITIVITY_BOOST`，随后无缝衔接 WDR v2.1、焦段/XPAN 构图、透视复原与 3D LUT；支持与 **JPG + DNG** 同时保存原片 DNG，异常时自动回退至硬件 JPEG 管线。
 
 ## 构建与签名

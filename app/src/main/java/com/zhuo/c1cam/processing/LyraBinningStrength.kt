@@ -1,7 +1,7 @@
 package com.zhuo.c1cam.processing
 
 /**
- * Residual blend strength for ConvNeXt-Lyra v2 4-in-1 linear RAW binning:
+ * Residual blend strength for Lyra v3 Hybrid-DiT 4-in-1 linear RAW binning:
  * `out = floor + strength * (pred - floor)`.
  */
 enum class LyraBinningStrength(
@@ -13,7 +13,7 @@ enum class LyraBinningStrength(
     CLEAN_100(
         storageValue = "clean_100",
         displayName = "100%",
-        choiceLabel = "100% · Clean (Full ConvNeXt-Lyra v2)",
+        choiceLabel = "100% · Clean (Full Lyra v3 Hybrid-DiT)",
         blendWeight = 1.0f
     ),
     NATURAL_80(

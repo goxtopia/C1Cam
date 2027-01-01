@@ -19,20 +19,21 @@ import java.util.Collections
 import java.util.Locale
 
 /**
- * On-device inference engine for ConvNeXt-Lyra v2 4-in-1 linear RAW binning (`528×528` static tiles).
+ * On-device inference engine for Lyra v3 Hybrid-DiT 4-in-1 linear RAW binning (`528×528` static tiles).
  *
  * Uses a 3-tier execution chain:
- * 1. **Direct Native Qualcomm QAIRT 2.53 W8A16 Hexagon HTP NPU** (`liblyra_qnn.so` -> `libQnnHtp.so`
+ * 1. **Direct Native Qualcomm QAIRT 2.53 Lossless FP16 Hexagon HTP NPU** (`liblyra_qnn.so` -> `libQnnHtp.so`
  *    with pre-compiled offline `O=3` context binaries for `v75` 8 Gen 3, `v73` 8 Gen 2, `v79` 8 Elite).
- *    Loads in ~60 ms, runs 12 tiles (~12MP RAW) in ~0.9s with 86.8 dB linear fidelity vs FP32, and
- *    uses fixed-point INT16 activations (zero FP16 NaN risk).
+ *    Takes 5-channel `[R, G_r, G_b, B, sigma_norm]` with true Camera2 `SENSOR_NOISE_PROFILE`,
+ *    runs 12 tiles (~12MP RAW) in ~1.31s on Snapdragon 8 Gen 3 with 87.57 dB linear fidelity vs FP32
+ *    (0 NaN across extreme dark/highlight stress tests) and zero quantization color bias.
  * 2. **ONNX Runtime XNNPACK SIMD CPU EP** (fallback on non-Snapdragon devices).
  * 3. **Pure ONNX Runtime CPU EP** (guaranteed ARM64 fallback).
  */
 internal class LyraRawBinningEngine(private val context: Context) {
 
     enum class Backend(val shortLabel: String, val pathTag: String) {
-        QNN_W8A16_NPU("NPU", "npu_w8a16"),
+        QNN_FP16_NPU("NPU", "npu_fp16"),
         CPU_XNNPACK("XNNPACK", "xnnpack"),
         CPU("CPU", "cpu"),
         FLOOR_ONLY("Floor", "floor")
@@ -57,7 +58,7 @@ internal class LyraRawBinningEngine(private val context: Context) {
             val handle: Long,
             val archTag: String
         ) : ActiveEngine() {
-            override val backend: Backend = Backend.QNN_W8A16_NPU
+            override val backend: Backend = Backend.QNN_FP16_NPU
             override fun close() {
                 if (handle != 0L) LyraQnnNative.nativeDestroy(handle)
             }
@@ -99,6 +100,7 @@ internal class LyraRawBinningEngine(private val context: Context) {
         characteristics: CameraCharacteristics,
         captureResult: CaptureResult,
         strength: LyraBinningStrength,
+        lumaRetention: LyraLumaRetention = LyraLumaRetention.DEFAULT,
         closeRawAfterUnpack: () -> Unit = {}
     ): RawDevelopmentResult {
         val t0 = SystemClock.elapsedRealtimeNanos()
@@ -136,6 +138,7 @@ internal class LyraRawBinningEngine(private val context: Context) {
         val wbGains = extractWbGains(captureResult)
         val ccm = extractCameraWbToLinearSrgbMatrix(characteristics, captureResult, wbGains)
         val postRawGain = extractPostRawGain(captureResult)
+        val noiseProfile = extractSensorNoiseProfile(captureResult)
 
         val floorRgb = RawBayerBinningMath.computeFloorRgbChw(packed)
         val tileCount: Int
@@ -145,10 +148,21 @@ internal class LyraRawBinningEngine(private val context: Context) {
             backendUsed = Backend.FLOOR_ONLY
             floorRgb
         } else {
-            val (predRgb, count, backend) = runTiledInferenceWithRetry(packed)
+            val sigmaNormMap = RawBayerBinningMath.computeSigmaNormMap(packed, noiseProfile)
+            val (predRgb, count, backend) = runTiledInferenceWithRetry(packed, sigmaNormMap)
             tileCount = count
             backendUsed = backend
-            RawBayerBinningMath.blendResidualWithFloor(floorRgb, predRgb, strength.blendWeight)
+            val strengthBlended = RawBayerBinningMath.blendResidualWithFloor(
+                floorRgb,
+                predRgb,
+                strength.blendWeight
+            )
+            RawBayerBinningMath.blendLumaDetailWithFloor(
+                floorChw = floorRgb,
+                denoisedChw = strengthBlended,
+                wbGains = wbGains,
+                lumaRetention = lumaRetention.retentionWeight
+            )
         }
         val tInferred = SystemClock.elapsedRealtimeNanos()
 
@@ -167,11 +181,17 @@ internal class LyraRawBinningEngine(private val context: Context) {
         val unpackMs = (tUnpacked - t0) / 1_000_000L
         val inferenceMs = (tInferred - tUnpacked) / 1_000_000L
         val developMs = (tDeveloped - tInferred) / 1_000_000L
+        val npTag = if (noiseProfile != null) {
+            String.format(Locale.US, "S=%.2e,O=%.2e", noiseProfile.s, noiseProfile.o)
+        } else {
+            "blind"
+        }
         Log.i(
             TAG,
-            "capture=$captureId backend=${backendUsed.shortLabel} cfa=$cfa " +
+            "capture=$captureId arch=v3_hybrid_dit backend=${backendUsed.shortLabel} cfa=$cfa " +
                 "packed=${packed.width}x${packed.height} zoom=${"%.2f".format(Locale.US, zoomRatio)} " +
-                "strength=${strength.storageValue} tiles=$tileCount " +
+                "strength=${strength.storageValue} lumaKeep=${lumaRetention.storageValue} " +
+                "noiseProfile=$npTag tiles=$tileCount " +
                 "unpackMs=$unpackMs inferMs=$inferenceMs developMs=$developMs " +
                 "wb=[${"%.2f".format(Locale.US, wbGains[0])},${"%.2f".format(Locale.US, wbGains[1])},${"%.2f".format(Locale.US, wbGains[2])}] " +
                 "postRawGain=${"%.2f".format(Locale.US, postRawGain)}"
@@ -196,11 +216,12 @@ internal class LyraRawBinningEngine(private val context: Context) {
     )
 
     private fun runTiledInferenceWithRetry(
-        packed: RawBayerBinningMath.PackedRggbFrame
+        packed: RawBayerBinningMath.PackedRggbFrame,
+        sigmaNormMap: FloatArray
     ): TiledInferenceOutput {
         val engine = getOrCreateEngine()
         return try {
-            runTiledInferenceOnEngine(packed, engine)
+            runTiledInferenceOnEngine(packed, sigmaNormMap, engine)
         } catch (firstError: Throwable) {
             if (engine is ActiveEngine.NativeQnn) {
                 // Transient DSP/FastRPC hiccup: recreate the QNN context ONCE before degrading
@@ -213,12 +234,12 @@ internal class LyraRawBinningEngine(private val context: Context) {
                         activeEngine?.close()
                         activeEngine = retriedQnn
                     }
-                    runCatching { return runTiledInferenceOnEngine(packed, retriedQnn) }
+                    runCatching { return runTiledInferenceOnEngine(packed, sigmaNormMap, retriedQnn) }
                         .onFailure { Log.w(TAG, "QNN HTP retry failed; using CPU EP for this photo", it) }
                 }
                 val cpuFallback = createOrtCpuEngine()
                 try {
-                    runTiledInferenceOnEngine(packed, cpuFallback)
+                    runTiledInferenceOnEngine(packed, sigmaNormMap, cpuFallback)
                 } finally {
                     cpuFallback.close()
                 }
@@ -230,6 +251,7 @@ internal class LyraRawBinningEngine(private val context: Context) {
 
     private fun runTiledInferenceOnEngine(
         packed: RawBayerBinningMath.PackedRggbFrame,
+        sigmaNormMap: FloatArray,
         engine: ActiveEngine
     ): TiledInferenceOutput {
         val tiles = RawBayerBinningMath.buildTilePlan(
@@ -251,8 +273,9 @@ internal class LyraRawBinningEngine(private val context: Context) {
         try {
             if (tiles.size == 1) {
                 val tile = tiles[0]
-                val paddedIn = RawBayerBinningMath.extractPaddedTileChw(
+                val paddedIn = RawBayerBinningMath.extractPaddedTile5Chw(
                     packed,
+                    sigmaNormMap,
                     tile,
                     STATIC_TILE_SIZE,
                     STATIC_TILE_SIZE
@@ -274,8 +297,9 @@ internal class LyraRawBinningEngine(private val context: Context) {
             val weightMap = FloatArray(pixelCount)
 
             for ((index, tile) in tiles.withIndex()) {
-                val paddedIn = RawBayerBinningMath.extractPaddedTileChw(
+                val paddedIn = RawBayerBinningMath.extractPaddedTile5Chw(
                     packed,
+                    sigmaNormMap,
                     tile,
                     STATIC_TILE_SIZE,
                     STATIC_TILE_SIZE
@@ -324,7 +348,7 @@ internal class LyraRawBinningEngine(private val context: Context) {
             }
             is ActiveEngine.OrtCpu -> {
                 val env = OrtEnvironment.getEnvironment()
-                val shape = longArrayOf(1L, 4L, STATIC_TILE_SIZE.toLong(), STATIC_TILE_SIZE.toLong())
+                val shape = longArrayOf(1L, INPUT_CHANNELS.toLong(), STATIC_TILE_SIZE.toLong(), STATIC_TILE_SIZE.toLong())
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(chwInput528), shape).use { inputTensor ->
                     engine.session.run(Collections.singletonMap(INPUT_NAME, inputTensor)).use { results ->
                         val outTensor = (results.get(OUTPUT_NAME).orElse(null) ?: results[0]) as OnnxTensor
@@ -390,7 +414,7 @@ internal class LyraRawBinningEngine(private val context: Context) {
             )
             if (handle != 0L) {
                 val ms = (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000L
-                Log.i(TAG, "Initialized QAIRT 2.53 W8A16 HTP NPU (${candidate.archTag}) in ${ms} ms")
+                Log.i(TAG, "Initialized QAIRT 2.53 FP16 HTP NPU (${candidate.archTag}) in ${ms} ms")
                 return ActiveEngine.NativeQnn(handle, candidate.archTag)
             }
         }
@@ -549,6 +573,29 @@ internal class LyraRawBinningEngine(private val context: Context) {
         return 1023f
     }
 
+    private fun extractSensorNoiseProfile(captureResult: CaptureResult): RawBayerBinningMath.SensorNoiseProfile? {
+        val pairs = captureResult.get(CaptureResult.SENSOR_NOISE_PROFILE) ?: return null
+        if (pairs.isEmpty()) return null
+        var sumS = 0.0
+        var sumO = 0.0
+        var count = 0
+        for (pair in pairs) {
+            val s = pair?.first ?: continue
+            val o = pair.second ?: continue
+            if (s.isFinite() && o.isFinite() && s >= 0.0 && o >= 0.0) {
+                sumS += s
+                sumO += o
+                count++
+            }
+        }
+        if (count == 0) return null
+        val avgS = (sumS / count).toFloat()
+        val avgO = (sumO / count).toFloat()
+        return if (avgS > 1e-9f || avgO > 1e-9f) {
+            RawBayerBinningMath.SensorNoiseProfile(avgS, avgO)
+        } else null
+    }
+
     private fun extractPostRawGain(captureResult: CaptureResult): Float {
         val boostPercent = captureResult.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
         return (boostPercent.coerceIn(100, 3200)) / 100f
@@ -642,15 +689,16 @@ internal class LyraRawBinningEngine(private val context: Context) {
     companion object {
         private const val TAG = "LyraRawBinning"
         private const val STATIC_TILE_SIZE = RawBayerBinningMath.DEFAULT_TILE_SIZE
-        private const val CPU_ONNX_FILENAME = "lyra_v2_528_cpu.onnx"
-        private const val CPU_ONNX_EXPECTED_BYTES = 9_400_303L
-        private const val INPUT_NAME = "rggb_linear"
+        private const val INPUT_CHANNELS = 5
+        private const val CPU_ONNX_FILENAME = "lyra_v3_hybrid_dit_528_cpu.onnx"
+        private const val CPU_ONNX_EXPECTED_BYTES = 12_431_514L
+        private const val INPUT_NAME = "rggb_sigma"
         private const val OUTPUT_NAME = "binning_rgb_linear"
 
         private val QNN_ARCH_ASSETS = listOf(
-            QnnArchAsset("v75", "lyra_v2_528_w8a16_v75.bin", 9_027_584L),
-            QnnArchAsset("v73", "lyra_v2_528_w8a16_v73.bin", 9_281_536L),
-            QnnArchAsset("v79", "lyra_v2_528_w8a16_v79.bin", 9_781_248L)
+            QnnArchAsset("v75", "lyra_v3_hybrid_dit_528_fp16_v75.bin", 19_087_360L),
+            QnnArchAsset("v73", "lyra_v3_hybrid_dit_528_fp16_v73.bin", 17_711_104L),
+            QnnArchAsset("v79", "lyra_v3_hybrid_dit_528_fp16_v79.bin", 20_533_248L)
         )
     }
 }

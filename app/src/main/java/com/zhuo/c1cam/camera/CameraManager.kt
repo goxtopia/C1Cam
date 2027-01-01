@@ -553,6 +553,7 @@ class CameraManager(
         val outputFormat = appSettings.imageOutputFormat
         val lyraRawBinningEnabled = appSettings.isLyraRawBinningEnabled
         val lyraRawBinningStrength = appSettings.lyraRawBinningStrength
+        val lyraLumaRetention = appSettings.lyraLumaRetention
         val characteristics = rawCharacteristics
         val includeRaw = capture.outputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG && characteristics != null
         val saveDng = includeRaw && outputFormat.includesRaw
@@ -829,6 +830,7 @@ class CameraManager(
                                 characteristics = checkNotNull(characteristics),
                                 captureResult = captureResult,
                                 strength = lyraRawBinningStrength,
+                                lumaRetention = lyraLumaRetention,
                                 normalizedViewPoints = points,
                                 viewW = viewW,
                                 viewH = viewH,

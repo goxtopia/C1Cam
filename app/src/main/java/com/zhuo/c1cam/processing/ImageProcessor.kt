@@ -69,6 +69,7 @@ class ImageProcessor(private val context: Context) {
         characteristics: CameraCharacteristics,
         captureResult: CaptureResult,
         strength: LyraBinningStrength,
+        lumaRetention: LyraLumaRetention = LyraLumaRetention.DEFAULT,
         normalizedViewPoints: List<PointF>,
         viewW: Int,
         viewH: Int,
@@ -94,6 +95,7 @@ class ImageProcessor(private val context: Context) {
             characteristics = characteristics,
             captureResult = captureResult,
             strength = strength,
+            lumaRetention = lumaRetention,
             closeRawAfterUnpack = closeRawAfterUnpack
         )
 
@@ -164,7 +166,7 @@ class ImageProcessor(private val context: Context) {
             workingBitmap = finalBitmap
 
             val pixelsReadyNanos = SystemClock.elapsedRealtimeNanos()
-            val pathTag = "lyra_raw_v2_${developed.backend.pathTag}_${strength.storageValue}"
+            val pathTag = "lyra_raw_v3_dit_${developed.backend.pathTag}_${strength.storageValue}"
             val badge = if (developed.backend == LyraRawBinningEngine.Backend.FLOOR_ONLY) {
                 "0% Floor"
             } else {

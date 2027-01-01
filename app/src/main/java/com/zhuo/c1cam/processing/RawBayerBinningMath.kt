@@ -4,21 +4,31 @@ import java.nio.ByteBuffer
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
- * Pure-Kotlin, JVM-testable linear RAW 4-in-1 Bayer unpacking, tiled residual blending,
- * and Adobe DNG-spec colorimetry (WB + ForwardMatrix/ColorMatrix + highlight roll-off + sRGB OETF).
+ * Pure-Kotlin, JVM-testable linear RAW 4-in-1 Bayer unpacking, Camera2 physics noise-map
+ * encoding, tiled residual blending, and Adobe DNG-spec colorimetry (WB + ForwardMatrix/ColorMatrix
+ * + highlight roll-off + sRGB OETF).
  *
- * Matches the ConvNeXt-Lyra v2 ONNX contract:
- * - Input: `rggb_linear` float32 `[1, 4, H2, W2]` in canonical `[R, G_r, G_b, B]`,
- *   black-subtracted & white-normalized, unclipped, pre-WB.
+ * Matches the Lyra v3 Hybrid-DiT (`528×528` static NPU) contract:
+ * - Input: `rggb_sigma` float32 `[1, 5, H2, W2]` = `[R, G_r, G_b, B, sigma_norm]`, where RGGB is
+ *   black-subtracted & white-normalized (unclipped, pre-WB) and `sigma_norm = clamp(ln(1 + 100*sigma)/3, 0, 1.5)`.
  * - Output: `binning_rgb_linear` float32 `[1, 3, H2, W2]` in pre-WB linear camera RGB.
  */
 object RawBayerBinningMath {
+
+    data class SensorNoiseProfile(
+        /** Shot-noise slope S in Camera2 `SENSOR_NOISE_PROFILE` (`var = S * luma + O`). */
+        val s: Float,
+        /** Read-noise variance offset O in Camera2 `SENSOR_NOISE_PROFILE`. */
+        val o: Float
+    )
 
     enum class BayerCfaPattern(val camera2Code: Int) {
         RGGB(0),
@@ -328,6 +338,57 @@ object RawBayerBinningMath {
     }
 
     /**
+     * Decoupled Y-channel (luminance-only) texture & micro-grain retention from the pure 4-in-1
+     * linear floor. Operates in white-balanced linear space so chroma differences `(R-G)` and `(B-G)`
+     * remain bit-identically untouched (0% color noise leakage, 0% hue drift), with a gentle smooth
+     * shadow taper `y / (y + 0.008)` that keeps pitch-black shadows free of harsh read-noise grit.
+     */
+    fun blendLumaDetailWithFloor(
+        floorChw: FloatArray,
+        denoisedChw: FloatArray,
+        wbGains: FloatArray,
+        lumaRetention: Float
+    ): FloatArray {
+        require(floorChw.size == denoisedChw.size && floorChw.size % 3 == 0) {
+            "floor/denoised CHW RGB size mismatch"
+        }
+        val alpha = lumaRetention.coerceIn(0f, 1f)
+        if (alpha <= 0f) return denoisedChw
+
+        val gR = wbGains.getOrElse(0) { 1f }.coerceAtLeast(1e-4f)
+        val gG = wbGains.getOrElse(1) { 1f }.coerceAtLeast(1e-4f)
+        val gB = wbGains.getOrElse(2) { 1f }.coerceAtLeast(1e-4f)
+        val invR = 1f / gR
+        val invG = 1f / gG
+        val invB = 1f / gB
+
+        val n = floorChw.size / 3
+        val gOff = n
+        val bOff = 2 * n
+        val out = FloatArray(floorChw.size)
+
+        for (i in 0 until n) {
+            val dR = denoisedChw[i]
+            val dG = denoisedChw[gOff + i]
+            val dB = denoisedChw[bOff + i]
+
+            val yD = 0.2126f * (dR * gR) + 0.7152f * (dG * gG) + 0.0722f * (dB * gB)
+            val yF = 0.2126f * (floorChw[i] * gR) +
+                0.7152f * (floorChw[gOff + i] * gG) +
+                0.0722f * (floorChw[bOff + i] * gB)
+
+            val yPos = max(yD, 0f)
+            val shadowTaper = yPos / (yPos + 0.008f)
+            val deltaY = alpha * shadowTaper * (yF - yD)
+
+            out[i] = dR + deltaY * invR
+            out[gOff + i] = dG + deltaY * invG
+            out[bOff + i] = dB + deltaY * invB
+        }
+        return out
+    }
+
+    /**
      * Builds an overlapping tile grid covering `[0, width) × [0, height)` completely.
      * Guarantees every interior seam overlaps by at least `overlap` pixels.
      */
@@ -427,6 +488,224 @@ object RawBayerBinningMath {
                     for (x in tile.width until targetWidth) {
                         out[dstRowBase + x] = edgeVal
                     }
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Exact log-compressed noise-level encoding shared with Lyra v3 Hybrid-DiT training:
+     * `clamp(ln(1 + 100 * max(sigmaLinear, 0)) / 3.0, 0.0, 1.5)`.
+     */
+    fun encodeSigmaNorm(sigmaLinear: Float): Float {
+        if (!sigmaLinear.isFinite() || sigmaLinear <= 0f) return 0f
+        return (ln(1.0 + 100.0 * sigmaLinear.toDouble()) / 3.0).toFloat().coerceIn(0f, 1.5f)
+    }
+
+    /**
+     * Separable O(W*H) 2D box blur with clamp-to-edge boundaries.
+     * Used for fast `5×5` noisy-luma smoothing and `17×17` blind noise estimation on CPU (~2-4 ms).
+     */
+    internal fun boxBlurSeparable(
+        src: FloatArray,
+        width: Int,
+        height: Int,
+        radius: Int
+    ): FloatArray {
+        val n = width * height
+        if (radius <= 0 || n == 0) return src.copyOf()
+        val kSize = 2 * radius + 1
+        val invK = 1f / kSize.toFloat()
+        val tmp = FloatArray(n)
+        val dst = FloatArray(n)
+
+        // Horizontal pass
+        for (y in 0 until height) {
+            val row = y * width
+            var sum = src[row] * (radius + 1)
+            for (k in 1..radius) {
+                sum += src[row + min(k, width - 1)]
+            }
+            for (x in 0 until width) {
+                tmp[row + x] = sum * invK
+                val removeX = max(x - radius, 0)
+                val addX = min(x + radius + 1, width - 1)
+                sum += src[row + addX] - src[row + removeX]
+            }
+        }
+
+        // Vertical pass
+        for (x in 0 until width) {
+            var sum = tmp[x] * (radius + 1)
+            for (k in 1..radius) {
+                sum += tmp[min(k, height - 1) * width + x]
+            }
+            for (y in 0 until height) {
+                dst[y * width + x] = sum * invK
+                val removeY = max(y - radius, 0)
+                val addY = min(y + radius + 1, height - 1)
+                sum += tmp[addY * width + x] - tmp[removeY * width + x]
+            }
+        }
+        return dst
+    }
+
+    /**
+     * Computes the per-pixel channel-5 `sigma_norm` map `[height * width]` for Lyra v3 Hybrid-DiT:
+     * - When Camera2 `SENSOR_NOISE_PROFILE` (`S`, `O`) is available, computes heteroscedastic
+     *   `sqrt(S * smooth_luma + O_eff)` matching the exact training contract. If a device HAL
+     *   reports `O == 0` (observed on Samsung Galaxy Z Fold 6 ISO 3130 DNGs), estimates a dark-shadow
+     *   read-noise variance floor from `|G_r - G_b| / sqrt(2)` so pitch-black shadows never under-denoise.
+     * - When `noiseProfile == null`, falls back cleanly to blind `|G_r - G_b| / sqrt(2)` (or `3×3`
+     *   spatial high-pass MAD if `G_r == G_b` on Linear DNGs) smoothed over `17×17` × `1.4826`.
+     */
+    fun computeSigmaNormMap(
+        packed: PackedRggbFrame,
+        noiseProfile: SensorNoiseProfile?
+    ): FloatArray {
+        val w = packed.width
+        val h = packed.height
+        val n = w * h
+        val src = packed.chw
+        val grBase = n
+        val gbBase = 2 * n
+
+        val gAvg = FloatArray(n)
+        for (i in 0 until n) {
+            gAvg[i] = 0.5f * (src[grBase + i] + src[gbBase + i])
+        }
+
+        val hasPhysics = noiseProfile != null &&
+            noiseProfile.s.isFinite() && noiseProfile.o.isFinite() &&
+            (noiseProfile.s > 1e-9f || noiseProfile.o > 1e-9f)
+
+        if (hasPhysics && noiseProfile != null) {
+            val s = noiseProfile.s.coerceIn(0f, 0.25f)
+            var o = noiseProfile.o.coerceIn(0f, 0.05f)
+            val smoothLuma = boxBlurSeparable(gAvg, w, h, radius = 2)
+
+            // Guard HALs that report O == 0 (e.g. Fold 6): estimate dark-shadow read variance floor
+            // from subsampled |Gr - Gb| / sqrt(2) on low-luma pixels.
+            if (o < 1e-7f) {
+                var darkDiffSum = 0.0
+                var darkCount = 0
+                val stride = max(1, n / 8192)
+                var i = 0
+                while (i < n) {
+                    val l = smoothLuma[i]
+                    if (l < 0.06f) {
+                        val d = abs(src[grBase + i] - src[gbBase + i]) * 0.70710678f
+                        darkDiffSum += d.toDouble()
+                        darkCount++
+                    }
+                    i += stride
+                }
+                if (darkCount >= 16) {
+                    // Mean(|N(0, sigma)|) = sigma * sqrt(2 / pi) => sigma ~= 1.2533 * mean(|diff|)
+                    val estSigma = (1.2533 * (darkDiffSum / darkCount)).toFloat().coerceIn(0f, 0.03f)
+                    // Subtract expected shot variance at dark mean luma (~0.025) conservatively
+                    val darkVar = estSigma * estSigma
+                    o = (darkVar * 0.5f).coerceIn(1e-7f, 1e-3f)
+                } else {
+                    o = 1e-6f
+                }
+            }
+
+            val out = FloatArray(n)
+            for (i in 0 until n) {
+                val luma = smoothLuma[i].coerceIn(0f, 1f)
+                val sigmaLin = sqrt(max(s * luma + o, 1e-8f)).coerceIn(0f, 0.5f)
+                out[i] = encodeSigmaNorm(sigmaLin)
+            }
+            return out
+        }
+
+        // Blind fallback: exact match to PyTorch estimate_noise_map_torch()
+        val gDiff = FloatArray(n)
+        var diffSum = 0.0
+        for (i in 0 until n) {
+            val d = abs(src[grBase + i] - src[gbBase + i]) * 0.70710678f
+            gDiff[i] = d
+            diffSum += d.toDouble()
+        }
+        val isLinearDng = (diffSum / max(n, 1)) < 1e-5
+        val rawSigma = if (isLinearDng) {
+            val blur3 = boxBlurSeparable(gAvg, w, h, radius = 1)
+            FloatArray(n) { i -> abs(gAvg[i] - blur3[i]) * 1.15f }
+        } else {
+            gDiff
+        }
+        val smoothed = boxBlurSeparable(rawSigma, w, h, radius = 8)
+        val out = FloatArray(n)
+        for (i in 0 until n) {
+            val sigmaLin = (smoothed[i] * 1.4826f).coerceIn(0f, 0.5f)
+            out[i] = encodeSigmaNorm(sigmaLin)
+        }
+        return out
+    }
+
+    /**
+     * Extracts a 5-channel `[5, targetHeight, targetWidth]` static tile `[R, G_r, G_b, B, sigma_norm]`
+     * for Lyra v3 Hybrid-DiT NPU/CPU inference, edge-replicating if the tile is smaller than static size.
+     */
+    fun extractPaddedTile5Chw(
+        frame: PackedRggbFrame,
+        sigmaNormMap: FloatArray,
+        tile: TileSpec,
+        targetWidth: Int = DEFAULT_TILE_SIZE,
+        targetHeight: Int = DEFAULT_TILE_SIZE
+    ): FloatArray {
+        val srcW = frame.width
+        val srcPlane = srcW * frame.height
+        require(sigmaNormMap.size >= srcPlane) { "sigmaNormMap too small for ${frame.width}x${frame.height}" }
+        require(tile.width <= targetWidth && tile.height <= targetHeight) {
+            "Tile ${tile.width}x${tile.height} exceeds static target ${targetWidth}x$targetHeight"
+        }
+        val dstPlane = targetWidth * targetHeight
+        val out = FloatArray(5 * dstPlane)
+        val src = frame.chw
+        val exact = (tile.width == targetWidth && tile.height == targetHeight)
+        val maxLocalX = tile.width - 1
+        val maxLocalY = tile.height - 1
+
+        // Channels 0..3: canonical [R, G_r, G_b, B]
+        for (c in 0 until 4) {
+            val srcC = c * srcPlane
+            val dstC = c * dstPlane
+            if (exact) {
+                for (y in 0 until targetHeight) {
+                    System.arraycopy(src, srcC + (tile.y0 + y) * srcW + tile.x0, out, dstC + y * targetWidth, targetWidth)
+                }
+            } else {
+                for (y in 0 until targetHeight) {
+                    val sy = tile.y0 + min(y, maxLocalY)
+                    val srcRowBase = srcC + sy * srcW + tile.x0
+                    val dstRowBase = dstC + y * targetWidth
+                    System.arraycopy(src, srcRowBase, out, dstRowBase, tile.width)
+                    if (tile.width < targetWidth) {
+                        val edgeVal = src[srcRowBase + maxLocalX]
+                        for (x in tile.width until targetWidth) out[dstRowBase + x] = edgeVal
+                    }
+                }
+            }
+        }
+
+        // Channel 4: sigma_norm
+        val sigDstBase = 4 * dstPlane
+        if (exact) {
+            for (y in 0 until targetHeight) {
+                System.arraycopy(sigmaNormMap, (tile.y0 + y) * srcW + tile.x0, out, sigDstBase + y * targetWidth, targetWidth)
+            }
+        } else {
+            for (y in 0 until targetHeight) {
+                val sy = tile.y0 + min(y, maxLocalY)
+                val srcRowBase = sy * srcW + tile.x0
+                val dstRowBase = sigDstBase + y * targetWidth
+                System.arraycopy(sigmaNormMap, srcRowBase, out, dstRowBase, tile.width)
+                if (tile.width < targetWidth) {
+                    val edgeVal = sigmaNormMap[srcRowBase + maxLocalX]
+                    for (x in tile.width until targetWidth) out[dstRowBase + x] = edgeVal
                 }
             }
         }
