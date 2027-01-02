@@ -35,9 +35,12 @@ class AppSettings(private val context: Context) {
     var isHighIsoPixelBinningEnabled = false
     var highIsoPixelBinningMode: PixelBinningMode = PixelBinningMode.TWO_BY_TWO
     var highIsoPixelBinningThreshold: Int = HighIsoPixelBinning.DEFAULT_ISO_THRESHOLD
-    var isLyraRawBinningEnabled = false
     var lyraRawBinningStrength: LyraBinningStrength = LyraBinningStrength.DEFAULT
     var lyraLumaRetention: LyraLumaRetention = LyraLumaRetention.DEFAULT
+
+    /** True when High ISO pixel binning is enabled and bound to the Lyra RAW 4-in-1 AI mode. */
+    val isLyraRawBinningActive: Boolean
+        get() = isHighIsoPixelBinningEnabled && highIsoPixelBinningMode.usesLyraRaw
     var isCropModeOff = false
     // Keep the preference key: existing WDR users now receive local base/detail mapping.
     var isWdrMode = false
@@ -90,7 +93,17 @@ class AppSettings(private val context: Context) {
                 HighIsoPixelBinning.DEFAULT_ISO_THRESHOLD
             )
         )
-        isLyraRawBinningEnabled = prefs.getBoolean(KEY_LYRA_RAW_BINNING_ENABLED, false)
+        // One-time seamless migration for V6-V8.2 users who had the standalone Lyra switch enabled:
+        // bind it automatically to High ISO pixel binning -> Lyra RAW 4-in-1 mode.
+        if (prefs.getBoolean(KEY_LYRA_RAW_BINNING_ENABLED, false)) {
+            isHighIsoPixelBinningEnabled = true
+            highIsoPixelBinningMode = PixelBinningMode.LYRA_RAW
+            prefs.edit()
+                .remove(KEY_LYRA_RAW_BINNING_ENABLED)
+                .putBoolean(KEY_HIGH_ISO_BINNING_ENABLED, true)
+                .putString(KEY_HIGH_ISO_BINNING_MODE, PixelBinningMode.LYRA_RAW.storageValue)
+                .apply()
+        }
         lyraRawBinningStrength = LyraBinningStrength.fromStorageValue(
             prefs.getString(KEY_LYRA_RAW_BINNING_STRENGTH, null)
         )
@@ -164,7 +177,7 @@ class AppSettings(private val context: Context) {
         editor.putBoolean(KEY_HIGH_ISO_BINNING_ENABLED, isHighIsoPixelBinningEnabled)
         editor.putString(KEY_HIGH_ISO_BINNING_MODE, highIsoPixelBinningMode.storageValue)
         editor.putInt(KEY_HIGH_ISO_BINNING_THRESHOLD, highIsoPixelBinningThreshold)
-        editor.putBoolean(KEY_LYRA_RAW_BINNING_ENABLED, isLyraRawBinningEnabled)
+        editor.remove(KEY_LYRA_RAW_BINNING_ENABLED)
         editor.putString(KEY_LYRA_RAW_BINNING_STRENGTH, lyraRawBinningStrength.storageValue)
         editor.putString(KEY_LYRA_LUMA_RETENTION, lyraLumaRetention.storageValue)
         editor.putBoolean(KEY_CROP_MODE_OFF, isCropModeOff)

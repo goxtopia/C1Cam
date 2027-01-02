@@ -695,20 +695,80 @@
 
                                 <TextView
                                     style="@style/C1_SettingsTitle"
-                                    android:text="Lyra RAW 4-in-1 binning" />
+                                    android:text="High ISO pixel binning" />
 
                                 <TextView
                                     style="@style/C1_SettingsSubtitle"
                                     android:maxWidth="250dp"
-                                    android:text="Lyra v3 Hybrid-DiT linear RAW denoiser · requires RAW" />
+                                    android:text="Auto-activates above ISO threshold (Algorithm or Lyra RAW AI)" />
                             </LinearLayout>
 
                             <com.google.android.material.materialswitch.MaterialSwitch
-                                android:id="@+id/lyra_raw_binning_switch"
+                                android:id="@+id/high_iso_pixel_binning_switch"
                                 style="@style/C1_SettingsSwitch" />
                         </LinearLayout>
 
                         <View style="@style/C1_SettingsDivider" />
+
+                        <LinearLayout
+                            android:id="@+id/pixel_binning_mode_row"
+                            style="@style/C1_SettingsRow">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:orientation="vertical">
+
+                                <TextView
+                                    style="@style/C1_SettingsTitle"
+                                    android:text="Pixel binning mode" />
+
+                                <TextView
+                                    style="@style/C1_SettingsSubtitle"
+                                    android:text="Algorithmic 2×2/4×4 or Lyra v3 Hybrid-DiT RAW 4-in-1" />
+                            </LinearLayout>
+
+                            <TextView
+                                android:id="@+id/pixel_binning_mode_value"
+                                style="@style/C1_SettingsValue"
+                                tools:text="Lyra RAW 4-in-1" />
+
+                            <ImageView style="@style/C1_SettingsChevron" />
+                        </LinearLayout>
+
+                        <View style="@style/C1_SettingsDivider" />
+
+                        <LinearLayout
+                            android:id="@+id/pixel_binning_threshold_row"
+                            style="@style/C1_SettingsRow">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:orientation="vertical">
+
+                                <TextView
+                                    style="@style/C1_SettingsTitle"
+                                    android:text="Binning ISO threshold" />
+
+                                <TextView
+                                    style="@style/C1_SettingsSubtitle"
+                                    android:text="Pure algorithm below threshold · binning above" />
+                            </LinearLayout>
+
+                            <TextView
+                                android:id="@+id/pixel_binning_threshold_value"
+                                style="@style/C1_SettingsValue"
+                                tools:text="ISO &gt; 1600" />
+
+                            <ImageView style="@style/C1_SettingsChevron" />
+                        </LinearLayout>
+
+                        <View
+                            android:id="@+id/lyra_raw_binning_strength_divider"
+                            style="@style/C1_SettingsDivider" />
 
                         <LinearLayout
                             android:id="@+id/lyra_raw_binning_strength_row"
@@ -737,7 +797,9 @@
                             <ImageView style="@style/C1_SettingsChevron" />
                         </LinearLayout>
 
-                        <View style="@style/C1_SettingsDivider" />
+                        <View
+                            android:id="@+id/lyra_luma_retention_divider"
+                            style="@style/C1_SettingsDivider" />
 
                         <LinearLayout
                             android:id="@+id/lyra_luma_retention_row"
@@ -762,77 +824,6 @@
                                 android:id="@+id/lyra_luma_retention_value"
                                 style="@style/C1_SettingsValue"
                                 tools:text="0%" />
-
-                            <ImageView style="@style/C1_SettingsChevron" />
-                        </LinearLayout>
-
-                        <View style="@style/C1_SettingsDivider" />
-
-                        <LinearLayout style="@style/C1_SettingsSwitchRow">
-
-                            <TextView
-                                style="@style/C1_SettingsSwitchLabel"
-                                android:text="High ISO pixel binning" />
-
-                            <com.google.android.material.materialswitch.MaterialSwitch
-                                android:id="@+id/high_iso_pixel_binning_switch"
-                                style="@style/C1_SettingsSwitch" />
-                        </LinearLayout>
-
-                        <View style="@style/C1_SettingsDivider" />
-
-                        <LinearLayout
-                            android:id="@+id/pixel_binning_mode_row"
-                            style="@style/C1_SettingsRow">
-
-                            <LinearLayout
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:orientation="vertical">
-
-                                <TextView
-                                    style="@style/C1_SettingsTitle"
-                                    android:text="Pixel binning mode" />
-
-                                <TextView
-                                    style="@style/C1_SettingsSubtitle"
-                                    android:text="Average neighboring pixels into one" />
-                            </LinearLayout>
-
-                            <TextView
-                                android:id="@+id/pixel_binning_mode_value"
-                                style="@style/C1_SettingsValue"
-                                tools:text="2×2 → 1" />
-
-                            <ImageView style="@style/C1_SettingsChevron" />
-                        </LinearLayout>
-
-                        <View style="@style/C1_SettingsDivider" />
-
-                        <LinearLayout
-                            android:id="@+id/pixel_binning_threshold_row"
-                            style="@style/C1_SettingsRow">
-
-                            <LinearLayout
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:orientation="vertical">
-
-                                <TextView
-                                    style="@style/C1_SettingsTitle"
-                                    android:text="Binning ISO threshold" />
-
-                                <TextView
-                                    style="@style/C1_SettingsSubtitle"
-                                    android:text="Enable only above the selected ISO" />
-                            </LinearLayout>
-
-                            <TextView
-                                android:id="@+id/pixel_binning_threshold_value"
-                                style="@style/C1_SettingsValue"
-                                tools:text="ISO &gt; 1600" />
 
                             <ImageView style="@style/C1_SettingsChevron" />
                         </LinearLayout>

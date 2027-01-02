@@ -55,7 +55,11 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var outputFormatValue: TextView
     private lateinit var jpegQualityValue: TextView
     private lateinit var chromaDenoiseValue: TextView
+    private lateinit var lyraRawBinningStrengthRow: View
+    private lateinit var lyraRawBinningStrengthDivider: View
     private lateinit var lyraRawBinningStrengthValue: TextView
+    private lateinit var lyraLumaRetentionRow: View
+    private lateinit var lyraLumaRetentionDivider: View
     private lateinit var lyraLumaRetentionValue: TextView
     private lateinit var pixelBinningModeValue: TextView
     private lateinit var pixelBinningThresholdValue: TextView
@@ -101,7 +105,11 @@ class SettingsActivity : AppCompatActivity() {
         outputFormatValue = findViewById(R.id.output_format_value)
         jpegQualityValue = findViewById(R.id.jpeg_quality_value)
         chromaDenoiseValue = findViewById(R.id.chroma_denoise_value)
+        lyraRawBinningStrengthRow = findViewById(R.id.lyra_raw_binning_strength_row)
+        lyraRawBinningStrengthDivider = findViewById(R.id.lyra_raw_binning_strength_divider)
         lyraRawBinningStrengthValue = findViewById(R.id.lyra_raw_binning_strength_value)
+        lyraLumaRetentionRow = findViewById(R.id.lyra_luma_retention_row)
+        lyraLumaRetentionDivider = findViewById(R.id.lyra_luma_retention_divider)
         lyraLumaRetentionValue = findViewById(R.id.lyra_luma_retention_value)
         pixelBinningModeValue = findViewById(R.id.pixel_binning_mode_value)
         pixelBinningThresholdValue = findViewById(R.id.pixel_binning_threshold_value)
@@ -207,16 +215,11 @@ class SettingsActivity : AppCompatActivity() {
             appSettings.isEdgeModeOff = it
         }
         bindSwitch(
-            R.id.lyra_raw_binning_switch,
-            appSettings.isLyraRawBinningEnabled
-        ) {
-            appSettings.isLyraRawBinningEnabled = it
-        }
-        bindSwitch(
             R.id.high_iso_pixel_binning_switch,
             appSettings.isHighIsoPixelBinningEnabled
         ) {
             appSettings.isHighIsoPixelBinningEnabled = it
+            updateSummaries()
         }
         bindSwitch(R.id.crop_mode_off_switch, appSettings.isCropModeOff) {
             appSettings.isCropModeOff = it
@@ -302,9 +305,9 @@ class SettingsActivity : AppCompatActivity() {
             SelectionMode.LYRA_LUMA_RETENTION ->
                 "Restores original RAW Y-channel texture & monochrome grain while keeping 100% of Hybrid-DiT chroma denoising."
             SelectionMode.PIXEL_BINNING_MODE ->
-                "Each output pixel is the exact average of a 2×2 or 4×4 source block."
+                "Choose algorithmic averaging or Lyra v3 Hybrid-DiT linear RAW 4-in-1 (activates above the ISO threshold)."
             SelectionMode.PIXEL_BINNING_THRESHOLD ->
-                "Pixel binning starts only when capture ISO is higher than this value."
+                "Below this ISO, shots stay on the fast pure-algorithm pipeline. Choose Always to run on every shot."
             SelectionMode.INACTIVITY_TIMEOUT -> "The display stays awake until this period passes without interaction."
             SelectionMode.XPAN_UI_LAYOUT ->
                 "Choose between the compact instrument grid and the full-width viewfinder."
@@ -644,8 +647,9 @@ class SettingsActivity : AppCompatActivity() {
         return PixelBinningMode.entries.map { mode ->
             Choice(
                 label = when (mode) {
-                    PixelBinningMode.TWO_BY_TWO -> "2×2 → 1 · Quarter resolution"
-                    PixelBinningMode.FOUR_BY_FOUR -> "4×4 → 1 · One-sixteenth resolution"
+                    PixelBinningMode.TWO_BY_TWO -> "2×2 → 1 · Quarter resolution (Algorithm)"
+                    PixelBinningMode.FOUR_BY_FOUR -> "4×4 → 1 · One-sixteenth resolution (Algorithm)"
+                    PixelBinningMode.LYRA_RAW -> "Lyra RAW 4-in-1 · Hybrid-DiT AI denoiser (NPU)"
                 },
                 pixelBinningMode = mode,
                 selected = appSettings.highIsoPixelBinningMode == mode
@@ -656,9 +660,13 @@ class SettingsActivity : AppCompatActivity() {
     private fun pixelBinningThresholdChoices(): List<Choice> {
         return HighIsoPixelBinning.isoThresholdChoices.map { iso ->
             Choice(
-                label = "Above ISO $iso${
-                    if (iso == HighIsoPixelBinning.DEFAULT_ISO_THRESHOLD) " · Default" else ""
-                }",
+                label = if (iso == HighIsoPixelBinning.ALWAYS_ISO_THRESHOLD) {
+                    "Always (All ISO) · Run on every shot"
+                } else {
+                    "Above ISO $iso${
+                        if (iso == HighIsoPixelBinning.DEFAULT_ISO_THRESHOLD) " · Default" else ""
+                    }"
+                },
                 intValue = iso,
                 selected = appSettings.highIsoPixelBinningThreshold == iso
             )
@@ -735,8 +743,22 @@ class SettingsActivity : AppCompatActivity() {
         chromaDenoiseValue.text = appSettings.chromaDenoiseMode.displayName
         lyraRawBinningStrengthValue.text = appSettings.lyraRawBinningStrength.displayName
         lyraLumaRetentionValue.text = appSettings.lyraLumaRetention.displayName
+        val lyraOptionsVisibility = if (appSettings.highIsoPixelBinningMode.usesLyraRaw) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+        lyraRawBinningStrengthRow.visibility = lyraOptionsVisibility
+        lyraRawBinningStrengthDivider.visibility = lyraOptionsVisibility
+        lyraLumaRetentionRow.visibility = lyraOptionsVisibility
+        lyraLumaRetentionDivider.visibility = lyraOptionsVisibility
         pixelBinningModeValue.text = appSettings.highIsoPixelBinningMode.displayName
-        pixelBinningThresholdValue.text = "ISO > ${appSettings.highIsoPixelBinningThreshold}"
+        pixelBinningThresholdValue.text =
+            if (appSettings.highIsoPixelBinningThreshold == HighIsoPixelBinning.ALWAYS_ISO_THRESHOLD) {
+                "Always"
+            } else {
+                "ISO > ${appSettings.highIsoPixelBinningThreshold}"
+            }
         inactivityTimeoutValue.text = InactivityTimeout.label(
             appSettings.inactivityTimeoutMinutes
         )

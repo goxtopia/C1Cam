@@ -230,7 +230,13 @@ class MainActivity : AppCompatActivity() {
                     if (appSettings.isWdrMode && telemetry.wdrHighlightBiasEv < -0.05f) {
                         append(String.format(java.util.Locale.US, "  ·  WDR %+.1f", telemetry.wdrHighlightBiasEv))
                     }
-                    if (appSettings.isLyraRawBinningEnabled) {
+                    if (com.zhuo.c1cam.processing.HighIsoPixelBinning.shouldActivateLyraRaw(
+                            enabled = appSettings.isHighIsoPixelBinningEnabled,
+                            mode = appSettings.highIsoPixelBinningMode,
+                            isoThreshold = appSettings.highIsoPixelBinningThreshold,
+                            captureIso = telemetry.iso
+                        )
+                    ) {
                         append("  ·  LYRA")
                     }
                     if (telemetry.highlightClipFraction >= 0.02f) {

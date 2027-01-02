@@ -196,7 +196,8 @@ class CameraManager(
                 ?: return@addListener showCaptureResult("No back camera available")
             val rawSupported = ImageCapture.getImageCaptureCapabilities(cameraInfo)
                 .supportedOutputFormats.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
-            val needsRaw = appSettings.imageOutputFormat.includesRaw || appSettings.isLyraRawBinningEnabled
+            val lyraBinningActive = appSettings.isLyraRawBinningActive
+            val needsRaw = appSettings.imageOutputFormat.includesRaw || lyraBinningActive
             val useRaw = needsRaw && rawSupported
             rawCharacteristics = if (useRaw) {
                 val manager = activity.getSystemService(android.content.Context.CAMERA_SERVICE)
@@ -204,14 +205,14 @@ class CameraManager(
                 manager.getCameraCharacteristics(Camera2CameraInfo.from(cameraInfo).cameraId)
             } else null
             if (needsRaw && !useRaw) {
-                val reason = if (appSettings.isLyraRawBinningEnabled) {
-                    "RAW is not supported by this camera; Lyra RAW Binning unavailable"
+                val reason = if (lyraBinningActive) {
+                    "RAW unavailable; High ISO binning will use 2×2 algorithm"
                 } else {
                     "RAW is not supported by this camera; saving JPG only"
                 }
                 showCaptureResult(reason)
             }
-            if (useRaw && appSettings.isLyraRawBinningEnabled) {
+            if (useRaw && lyraBinningActive) {
                 runCatching {
                     captureProcessingExecutor.execute { imageProcessor.warmUpLyraEngine() }
                 }
@@ -420,7 +421,7 @@ class CameraManager(
 
     private fun currentSessionConfig(): CameraSessionConfig = CameraSessionConfig(
         isXpanMode = appSettings.isXpanMode,
-        needsRaw = appSettings.imageOutputFormat.includesRaw || appSettings.isLyraRawBinningEnabled,
+        needsRaw = appSettings.imageOutputFormat.includesRaw || appSettings.isLyraRawBinningActive,
         previewDisplayMode = appSettings.previewDisplayMode,
         isWdrMode = appSettings.isWdrMode,
         needsNormalAnalysis = !appSettings.isXpanMode &&
@@ -551,14 +552,18 @@ class CameraManager(
         val captureStartedAt = System.currentTimeMillis()
         val captureStartedElapsedNanos = SystemClock.elapsedRealtimeNanos()
         val outputFormat = appSettings.imageOutputFormat
-        val lyraRawBinningEnabled = appSettings.isLyraRawBinningEnabled
+        val isHighIsoPixelBinningEnabled = appSettings.isHighIsoPixelBinningEnabled
+        val highIsoPixelBinningMode = appSettings.highIsoPixelBinningMode
+        val highIsoPixelBinningThreshold = appSettings.highIsoPixelBinningThreshold
+        val lyraRawBinningSelected = appSettings.isLyraRawBinningActive
         val lyraRawBinningStrength = appSettings.lyraRawBinningStrength
         val lyraLumaRetention = appSettings.lyraLumaRetention
         val characteristics = rawCharacteristics
         val includeRaw = capture.outputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG && characteristics != null
         val saveDng = includeRaw && outputFormat.includesRaw
-        val useLyraRaw = includeRaw && lyraRawBinningEnabled
+        val useLyraRaw = includeRaw && lyraRawBinningSelected
         val lyraUsedPrimary = AtomicBoolean(false)
+        val lyraSkippedLowIso = AtomicBoolean(false)
         val lyraStatusBadge = AtomicReference<String?>(null)
         val lyraFallbackReason = AtomicReference<String?>(null)
         val completion = CaptureOutputCompletion(saveDng) { results ->
@@ -567,18 +572,23 @@ class CameraManager(
             val jpgSaved = results[CaptureOutputCompletion.Output.BITMAP] == true
             val rawSaved = results[CaptureOutputCompletion.Output.RAW] == true
             val usedLyra = lyraUsedPrimary.get()
+            val skippedLowIso = lyraSkippedLowIso.get()
             val badge = lyraStatusBadge.get()
             val fbReason = lyraFallbackReason.get()?.let { ": $it" }.orEmpty()
             showCaptureResult(when {
                 useLyraRaw && saveDng && jpgSaved && rawSaved ->
                     if (usedLyra) {
                         if (badge != null) "Lyra RAW ($badge) + DNG saved" else "Lyra RAW + DNG saved"
+                    } else if (skippedLowIso) {
+                        "JPG + DNG saved to Gallery"
                     } else {
                         "JPG + DNG saved (Lyra fallback$fbReason)"
                     }
                 useLyraRaw && !saveDng && jpgSaved ->
                     if (usedLyra) {
                         if (badge != null) "Lyra RAW ($badge) saved" else "Lyra RAW Binning saved"
+                    } else if (skippedLowIso) {
+                        "Saved to Gallery"
                     } else {
                         "Saved to Gallery (Lyra fallback$fbReason)"
                     }
@@ -588,7 +598,6 @@ class CameraManager(
                 saveDng && jpgSaved && rawSaved -> "JPG + DNG saved to Gallery"
                 saveDng && jpgSaved -> "JPG saved; DNG failed"
                 saveDng && rawSaved -> "DNG saved; JPG failed"
-                jpgSaved && lyraRawBinningEnabled && !includeRaw -> "Saved to Gallery (RAW unavailable)"
                 jpgSaved && outputFormat.includesRaw && !includeRaw -> "JPG saved (RAW unavailable)"
                 jpgSaved -> "Saved to Gallery"
                 else -> "Could not save photo"
@@ -597,9 +606,6 @@ class CameraManager(
         val jpegQuality = appSettings.jpegQuality
         val chromaDenoiseMode = appSettings.chromaDenoiseMode
         val wdrEnabled = appSettings.isWdrMode
-        val isHighIsoPixelBinningEnabled = appSettings.isHighIsoPixelBinningEnabled
-        val highIsoPixelBinningMode = appSettings.highIsoPixelBinningMode
-        val highIsoPixelBinningThreshold = appSettings.highIsoPixelBinningThreshold
         val isCropModeOff = XpanMode.effectiveCropModeOff(
             appSettings.isXpanMode,
             appSettings.isCropModeOff
@@ -813,6 +819,30 @@ class CameraManager(
                                 equivalentFocalLengthMm = focalLength,
                                 fallbackEv = exposureCompensationEv
                             )
+
+                            // Gate Lyra RAW binning on the exact captured frame ISO (> threshold):
+                            // low-ISO shots bypass NPU immediately and take the fast pure-algorithm JPEG path!
+                            val shouldRunLyra = com.zhuo.c1cam.processing.HighIsoPixelBinning.shouldActivateLyraRaw(
+                                enabled = isHighIsoPixelBinningEnabled,
+                                mode = highIsoPixelBinningMode,
+                                isoThreshold = highIsoPixelBinningThreshold,
+                                captureIso = captureMetadata.iso
+                            )
+                            if (!shouldRunLyra) {
+                                closeRawOnce()
+                                lyraSkippedLowIso.set(true)
+                                Log.i(
+                                    CAPTURE_PERF_TAG,
+                                    "capture=$captureId stage=lyra_bypass_low_iso " +
+                                        "iso=${captureMetadata.iso} threshold=$highIsoPixelBinningThreshold"
+                                )
+                                val heldFallback = fallbackCoordinator!!.onPrimaryFailed()
+                                if (heldFallback != null) {
+                                    processBitmap(heldFallback.first, captureMetadata)
+                                }
+                                return
+                            }
+
                             val toneMappingParams = if (wdrEnabled) {
                                 CameraAlgorithmRegistry.toneParameterEstimator.estimate(
                                     metrics = capturedExposureMetrics,
@@ -930,6 +960,8 @@ class CameraManager(
                             ToneMappingParams.DEFAULT
                         }
 
+                        val effectiveAlgoBinningEnabled =
+                            isHighIsoPixelBinningEnabled && !lyraSkippedLowIso.get()
                         val processedCapture = try {
                             imageProcessor.processCapturedImage(
                                 captureId,
@@ -940,7 +972,7 @@ class CameraManager(
                                 ratio,
                                 lut,
                                 chromaDenoiseMode,
-                                isHighIsoPixelBinningEnabled,
+                                effectiveAlgoBinningEnabled,
                                 highIsoPixelBinningMode,
                                 highIsoPixelBinningThreshold,
                                 isCropModeOff,

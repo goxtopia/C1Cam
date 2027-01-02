@@ -3,11 +3,29 @@ package com.zhuo.c1cam.processing
 import android.graphics.Bitmap
 
 object HighIsoPixelBinning {
+    const val ALWAYS_ISO_THRESHOLD = 0
     const val DEFAULT_ISO_THRESHOLD = 1600
-    val isoThresholdChoices = listOf(400, 800, 1600, 3200, 6400)
+    val isoThresholdChoices = listOf(ALWAYS_ISO_THRESHOLD, 400, 800, 1600, 3200, 6400)
 
     fun sanitizeThreshold(value: Int): Int {
         return value.takeIf { it in isoThresholdChoices } ?: DEFAULT_ISO_THRESHOLD
+    }
+
+    fun shouldActivate(
+        enabled: Boolean,
+        isoThreshold: Int,
+        captureIso: Int?
+    ): Boolean {
+        return enabled && captureIso != null && captureIso > isoThreshold
+    }
+
+    fun shouldActivateLyraRaw(
+        enabled: Boolean,
+        mode: PixelBinningMode,
+        isoThreshold: Int,
+        captureIso: Int?
+    ): Boolean {
+        return mode.usesLyraRaw && shouldActivate(enabled, isoThreshold, captureIso)
     }
 
     fun resolveFactor(
@@ -16,7 +34,7 @@ object HighIsoPixelBinning {
         isoThreshold: Int,
         captureIso: Int?
     ): Int {
-        return if (enabled && captureIso != null && captureIso > isoThreshold) {
+        return if (shouldActivate(enabled, isoThreshold, captureIso)) {
             mode.factor
         } else {
             1

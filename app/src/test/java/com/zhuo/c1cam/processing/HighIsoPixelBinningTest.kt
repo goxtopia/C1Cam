@@ -83,6 +83,69 @@ class HighIsoPixelBinningTest {
         )
     }
 
+    @Test
+    fun `lyra raw binning mode binds cleanly to high iso threshold and always mode`() {
+        assertEquals(PixelBinningMode.LYRA_RAW, PixelBinningMode.fromStorageValue("lyra_raw"))
+        // Below or equal to ISO threshold -> pure algorithm path (Lyra bypassed!)
+        assertEquals(
+            false,
+            HighIsoPixelBinning.shouldActivateLyraRaw(
+                enabled = true,
+                mode = PixelBinningMode.LYRA_RAW,
+                isoThreshold = 1600,
+                captureIso = 400
+            )
+        )
+        assertEquals(
+            false,
+            HighIsoPixelBinning.shouldActivateLyraRaw(
+                enabled = true,
+                mode = PixelBinningMode.LYRA_RAW,
+                isoThreshold = 1600,
+                captureIso = 1600
+            )
+        )
+        // Above ISO threshold -> Lyra RAW 4-in-1 activates!
+        assertEquals(
+            true,
+            HighIsoPixelBinning.shouldActivateLyraRaw(
+                enabled = true,
+                mode = PixelBinningMode.LYRA_RAW,
+                isoThreshold = 1600,
+                captureIso = 1601
+            )
+        )
+        // Always (threshold = 0) -> activates even at daylight ISO 50
+        assertEquals(
+            true,
+            HighIsoPixelBinning.shouldActivateLyraRaw(
+                enabled = true,
+                mode = PixelBinningMode.LYRA_RAW,
+                isoThreshold = HighIsoPixelBinning.ALWAYS_ISO_THRESHOLD,
+                captureIso = 50
+            )
+        )
+        // Disabled or algorithmic mode -> Lyra never activates
+        assertEquals(
+            false,
+            HighIsoPixelBinning.shouldActivateLyraRaw(
+                enabled = false,
+                mode = PixelBinningMode.LYRA_RAW,
+                isoThreshold = HighIsoPixelBinning.ALWAYS_ISO_THRESHOLD,
+                captureIso = 6400
+            )
+        )
+        assertEquals(
+            false,
+            HighIsoPixelBinning.shouldActivateLyraRaw(
+                enabled = true,
+                mode = PixelBinningMode.TWO_BY_TWO,
+                isoThreshold = HighIsoPixelBinning.ALWAYS_ISO_THRESHOLD,
+                captureIso = 6400
+            )
+        )
+    }
+
     private fun argb(alpha: Int, red: Int, green: Int, blue: Int): Int {
         return (alpha shl 24) or (red shl 16) or (green shl 8) or blue
     }

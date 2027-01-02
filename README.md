@@ -55,9 +55,10 @@ WDR 采用基底层与细节层分解的局部色调映射，并升级为**曝�
 
 - **无损 FP16 NPU 直驱（`~1.31s` 跑完 12MP 全图 / `87.57 dB` 数学无损）**：通过自研 16 KB 页对齐 C++ JNI 引擎（`liblyra_qnn.so`）直接加载 `v75`（骁龙 8 Gen 3，Z Fold 6 / Xperia 1 VI）、`v73`（骁龙 8 Gen 2，Xperia 1 V）、`v79`（骁龙 8 Elite）离线 `O=3` 原生 `FP16` 上下文 `.bin`（骁龙 8 Gen 3 实测单块 `109.2 ms`、与 FP32 线性 PSNR 高达 `87.57 dB`、`0` 暗部偏色、`0` NaN 溢出），拍摄瞬间自动拉起 HTP Burst 频点、拍完立即回落省电；非高通机型自动回退至 ONNX Runtime XNNPACK / CPU。
 - **真实物理噪声自校准 + 无偏 4 角双线性接缝平差（v1.7.2）**：实时读取每帧 Camera2 `SENSOR_NOISE_PROFILE`，并与实测 Bayer 像素级噪声 `|G_r - G_b| / √2` 做中位数自校准与逐像素上限保护（自动修正三星 Fold 6 等 50MP→12MP 四合一机型虚报 ~2.6× 方差与 `O=0` 暗部读出噪声底）；分块均匀分配最大重叠带（零额外分块），拼接前以无偏降噪掩码（`pred < 0.70`）联合求解全图 4 角双线性接缝最小二乘平差，同时根治超高 ISO 暗部飘蓝与极端逆光大面积灰墙接缝；复用分块输入缓冲并开启 HTP `RPC_POLLING_TIME` / `HMX_TIMEOUT` 保活进一步提速。在 SIDD-CC 928 块基准取得 `+13.06 dB` sRGB / `51.52 dB` 线性。
+- **高 ISO 像素合并自动绑定（v1.7.3 体验统一）**：`Lyra RAW 4-in-1` 直接整合为 `High ISO pixel binning` 的模式选项之一（与算法 `2×2 → 1`、`4×4 → 1` 并列），并共享 **Binning ISO 阈值**（支持 `Always (All ISO)` / `ISO > 400 / 800 / 1600 / 3200 / 6400`）。拍摄瞬间读取该帧真实 `SENSOR_SENSITIVITY` ISO：低 ISO 自动跳过 NPU 直走极速纯算法全分辨率管线，高 ISO 超过阈值时无缝唤起 Lyra RAW 4-in-1 NPU；旧版用户已开启的独立 Lyra 开关会自动无感迁移。
 - **双滑块质感控制（整体强度 + 独立 Y 通道细节保留）**：
-  - `Lyra RAW 4-in-1 binning`：支持 **100%（Clean）/ 80%（Natural）/ 60%（Subtle）/ 0%（纯四合一物理地板，关闭 AI）**。
-  - `Luma detail retention`（新）：仅将白平衡中性亮度通道（Rec.709 `Y`）的高频微纹理/单色颗粒从物理地板按 **0%（Clean，默认）/ 15%（Subtle）/ 30%（Natural）/ 50%（Film grain）** 叠回降噪结果，**色度完全保持 100% 纯净零彩噪回渗**，并在极黑暗部平滑衰减。
+  - `Lyra binning strength`：支持 **100%（Clean）/ 80%（Natural）/ 60%（Subtle）/ 0%（纯四合一物理地板，关闭 AI）**。
+  - `Luma detail retention`：仅将白平衡中性亮度通道（Rec.709 `Y`）的高频微纹理/单色颗粒从物理地板按 **0%（Clean，默认）/ 15%（Subtle）/ 30%（Natural）/ 50%（Film grain）** 叠回降噪结果，**色度完全保持 100% 纯净零彩噪回渗**，并在极黑暗部平滑衰减。
 - **Adobe DNG 1.4 色彩一致管线**：完整读取每帧动态黑电平/白电平、白平衡中性点、双光源色温插值 `ForwardMatrix` / `ColorMatrix`（含 Bradford D50→D65 色适应与 CCM 前高光防洋红裁切）及 `POST_RAW_SENSITIVITY_BOOST`，随后无缝衔接 WDR v2.1、焦段/XPAN 构图、透视复原与 3D LUT；支持与 **JPG + DNG** 同时保存原片 DNG，异常时自动回退至硬件 JPEG 管线。
 
 ## 构建与签名
