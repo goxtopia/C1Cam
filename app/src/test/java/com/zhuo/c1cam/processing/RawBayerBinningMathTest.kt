@@ -604,4 +604,89 @@ class RawBayerBinningMathTest {
         val gtIdx = (tiles[3].y0 + 100) * w + (tiles[3].x0 + 100)
         assertEquals(gt[2 * plane + gtIdx], tileRgbList[3][2 * tp + checkSlitNeighbor], 0.0005f)
     }
+
+    @Test
+    fun lyraV4Downsample128AndSpatialCtxSlicerMatchPyTorchAlignCornersFalse() {
+        // 1. Verify downsampleFullFrame5ChwTo128 preserves exact linear ramps across all 5 channels
+        val w = 256
+        val h = 192
+        val plane = w * h
+        val chw = FloatArray(4 * plane)
+        val sig = FloatArray(plane)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                val u = (x + 0.5f) / w.toFloat()
+                val v = (y + 0.5f) / h.toFloat()
+                chw[i] = u
+                chw[plane + i] = v
+                chw[2 * plane + i] = 0.5f * (u + v)
+                chw[3 * plane + i] = 1f - u
+                sig[i] = 0.2f + 0.6f * v
+            }
+        }
+        val thumb = RawBayerBinningMath.downsampleFullFrame5ChwTo128(
+            RawBayerBinningMath.PackedRggbFrame(w, h, chw),
+            sig
+        )
+        assertEquals(5 * 128 * 128, thumb.size)
+        val tp = 128 * 128
+        // Interior pixel (oy=64, ox=32) has exact align_corners=False normalized coords u=(32.5/128), v=(64.5/128)
+        val ox = 32
+        val oy = 64
+        val uExp = (ox + 0.5f) / 128f
+        val vExp = (oy + 0.5f) / 128f
+        assertEquals(uExp, thumb[oy * 128 + ox], 1e-5f)
+        assertEquals(vExp, thumb[tp + oy * 128 + ox], 1e-5f)
+        assertEquals(0.2f + 0.6f * vExp, thumb[4 * tp + oy * 128 + ox], 1e-5f)
+
+        // 2. Verify sliceGlobalCtxCropChw matches F.grid_sample(align_corners=False, padding_mode="border")
+        val g = 16
+        val gPlane = g * g
+        val cDim = 4
+        val globalCtx = FloatArray(cDim * gPlane)
+        for (c in 0 until cDim) {
+            for (y in 0 until g) {
+                for (x in 0 until g) {
+                    val u = (x + 0.5f) / g.toFloat()
+                    val v = (y + 0.5f) / g.toFloat()
+                    globalCtx[c * gPlane + y * g + x] = (c + 1) * 0.25f * u + 0.5f * v
+                }
+            }
+        }
+        val crop = RawBayerBinningMath.sliceGlobalCtxCropChw(
+            globalCtxChw = globalCtx,
+            x0Norm = 0.25f,
+            y0Norm = 0.125f,
+            x1Norm = 0.75f,
+            y1Norm = 0.625f,
+            channels = cDim,
+            gridSize = g,
+            outH = 66,
+            outW = 66
+        )
+        assertEquals(cDim * 66 * 66, crop.size)
+        // Check interior point (oy=33, ox=16) inside [0.25..0.75] x [0.125..0.625]
+        val cx = 16
+        val cy = 33
+        val gxN = 0.25f + 0.5f * ((cx + 0.5f) / 66f)
+        val gyN = 0.125f + 0.5f * ((cy + 0.5f) / 66f)
+        for (c in 0 until cDim) {
+            val expected = (c + 1) * 0.25f * gxN + 0.5f * gyN
+            assertEquals(expected, crop[c * 66 * 66 + cy * 66 + cx], 1e-5f)
+        }
+        // Check overlapping tile boundary agreement: Tile A's right edge x == Tile B's left edge x!
+        val cropA = RawBayerBinningMath.sliceGlobalCtxCropChw(globalCtx, 0f, 0f, 0.5f, 0.5f, cDim, g, 16, 16)
+        val cropB = RawBayerBinningMath.sliceGlobalCtxCropChw(globalCtx, 0.25f, 0f, 0.75f, 0.5f, cDim, g, 16, 16)
+        // Column 8 of cropA (u=8.5/16 -> x=0.5*8.5/16=0.265625) == Column 0 of cropB (x=0.25+0.5*0.5/16=0.265625)!
+        for (c in 0 until cDim) {
+            for (y in 0 until 16) {
+                assertEquals(
+                    cropA[c * 256 + y * 16 + 8],
+                    cropB[c * 256 + y * 16 + 0],
+                    1e-6f
+                )
+            }
+        }
+    }
 }

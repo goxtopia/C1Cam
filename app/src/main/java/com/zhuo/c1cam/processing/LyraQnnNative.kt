@@ -4,8 +4,8 @@ import android.util.Log
 
 /**
  * Thin JNI bridge to `liblyra_qnn.so` (16 KB page-aligned C++17 wrapper over Qualcomm QNN
- * `libQnnHtp.so` + `libQnnSystem.so`) for executing offline-compiled QAIRT 2.53 W8A16
- * Hexagon HTP context binaries directly on the NPU with zero ONNX Runtime overhead.
+ * `libQnnHtp.so` + `libQnnSystem.so`) for executing offline-compiled QAIRT 2.53 Lossless FP16
+ * Lyra v4 Dual-Stream Hexagon HTP context binaries on a shared HTP device/backend session.
  */
 internal object LyraQnnNative {
 
@@ -34,20 +34,31 @@ internal object LyraQnnNative {
     }
 
     @JvmStatic
-    external fun nativeCreate(
+    external fun nativeCreateDual(
         htpSoPath: String,
         systemSoPath: String,
-        contextBinaryPath: String
+        globalBinaryPath: String,
+        tileBinaryPath: String
     ): Long
 
     @JvmStatic
     external fun nativeSetBurst(handle: Long, enable: Boolean)
 
     @JvmStatic
-    external fun nativeRunTile(
+    external fun nativeRunGlobal(
         handle: Long,
-        inputChw: FloatArray,
-        outputChw: FloatArray
+        globalInChw: FloatArray,
+        outCtxChw: FloatArray,
+        outCond: FloatArray
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeRunTileDual(
+        handle: Long,
+        tileInChw: FloatArray,
+        ctxCropChw: FloatArray,
+        globalCond: FloatArray,
+        outputRgbChw: FloatArray
     ): Boolean
 
     @JvmStatic

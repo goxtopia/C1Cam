@@ -16,8 +16,8 @@ android {
         applicationId = "com.zhuo.c1cam"
         minSdk = 24
         targetSdk = 36
-        versionCode = 13
-        versionName = "1.7.3"
+        versionCode = 14
+        versionName = "1.8.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

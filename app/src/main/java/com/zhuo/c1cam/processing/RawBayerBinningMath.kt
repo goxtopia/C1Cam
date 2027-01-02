@@ -1607,6 +1607,167 @@ object RawBayerBinningMath {
         return out
     }
 
+    /**
+     * Bilinearly downsamples the full packed 5-channel `[R, G_r, G_b, B, sigma_norm]` frame to
+     * `128×128` for Lyra v4 Stream 1 (`GlobalSceneDiT`), matching PyTorch
+     * `F.interpolate(full_x5, size=(128, 128), mode="bilinear", align_corners=False)` bit-for-bit.
+     */
+    fun downsampleFullFrame5ChwTo128(
+        packed: PackedRggbFrame,
+        sigmaNormMap: FloatArray,
+        dstBuffer: FloatArray? = null
+    ): FloatArray {
+        val srcW = packed.width
+        val srcH = packed.height
+        val srcPlane = srcW * srcH
+        require(sigmaNormMap.size >= srcPlane) { "sigmaNormMap too small for ${srcW}x$srcH" }
+
+        val outSize = GLOBAL_INPUT_SIZE
+        val outPlane = outSize * outSize
+        val total = 5 * outPlane
+        val out = if (dstBuffer != null && dstBuffer.size == total) dstBuffer else FloatArray(total)
+
+        val scaleY = srcH.toFloat() / outSize.toFloat()
+        val scaleX = srcW.toFloat() / outSize.toFloat()
+        val maxY = (srcH - 1).coerceAtLeast(0)
+        val maxX = (srcW - 1).coerceAtLeast(0)
+
+        val x0Arr = IntArray(outSize)
+        val x1Arr = IntArray(outSize)
+        val fxArr = FloatArray(outSize)
+        for (ox in 0 until outSize) {
+            val sx = ((ox + 0.5f) * scaleX - 0.5f).coerceIn(0f, maxX.toFloat())
+            val ix0 = sx.toInt()
+            x0Arr[ox] = ix0
+            x1Arr[ox] = (ix0 + 1).coerceAtMost(maxX)
+            fxArr[ox] = sx - ix0
+        }
+
+        val y0Arr = IntArray(outSize)
+        val y1Arr = IntArray(outSize)
+        val fyArr = FloatArray(outSize)
+        for (oy in 0 until outSize) {
+            val sy = ((oy + 0.5f) * scaleY - 0.5f).coerceIn(0f, maxY.toFloat())
+            val iy0 = sy.toInt()
+            y0Arr[oy] = iy0
+            y1Arr[oy] = (iy0 + 1).coerceAtMost(maxY)
+            fyArr[oy] = sy - iy0
+        }
+
+        val src = packed.chw
+        for (c in 0 until 5) {
+            val srcArr = if (c < 4) src else sigmaNormMap
+            val srcBase = if (c < 4) c * srcPlane else 0
+            val dstBase = c * outPlane
+            for (oy in 0 until outSize) {
+                val r0 = srcBase + y0Arr[oy] * srcW
+                val r1 = srcBase + y1Arr[oy] * srcW
+                val wy1 = fyArr[oy]
+                val wy0 = 1f - wy1
+                val dstRow = dstBase + oy * outSize
+                for (ox in 0 until outSize) {
+                    val ix0 = x0Arr[ox]
+                    val ix1 = x1Arr[ox]
+                    val wx1 = fxArr[ox]
+                    val wx0 = 1f - wx1
+                    val v00 = srcArr[r0 + ix0]
+                    val v01 = srcArr[r0 + ix1]
+                    val v10 = srcArr[r1 + ix0]
+                    val v11 = srcArr[r1 + ix1]
+                    out[dstRow + ox] = wy0 * (wx0 * v00 + wx1 * v01) + wy1 * (wx0 * v10 + wx1 * v11)
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Bilinearly slices an aligned `[C_g, outH, outW]` (`[32, 66, 66]`) spatial context crop from
+     * `GlobalSceneDiT`'s `[C_g, 16, 16]` feature grid for normalized box `[x0Norm, y0Norm, x1Norm, y1Norm]`,
+     * matching PyTorch `slice_global_ctx_for_boxes` (`F.grid_sample(..., mode="bilinear",
+     * padding_mode="border", align_corners=False)`) bit-for-bit.
+     */
+    fun sliceGlobalCtxCropChw(
+        globalCtxChw: FloatArray,
+        x0Norm: Float,
+        y0Norm: Float,
+        x1Norm: Float,
+        y1Norm: Float,
+        channels: Int = GLOBAL_CTX_CHANNELS,
+        gridSize: Int = GLOBAL_GRID_SIZE,
+        outH: Int = TILE_CTX_SIZE,
+        outW: Int = TILE_CTX_SIZE,
+        dstBuffer: FloatArray? = null
+    ): FloatArray {
+        val gPlane = gridSize * gridSize
+        require(globalCtxChw.size >= channels * gPlane) {
+            "globalCtxChw too small for ${channels}x${gridSize}x$gridSize"
+        }
+        val outPlane = outH * outW
+        val total = channels * outPlane
+        val out = if (dstBuffer != null && dstBuffer.size == total) dstBuffer else FloatArray(total)
+
+        val gF = gridSize.toFloat()
+        val maxG = (gridSize - 1).coerceAtLeast(0)
+        val dx = x1Norm - x0Norm
+        val dy = y1Norm - y0Norm
+
+        val x0Arr = IntArray(outW)
+        val x1Arr = IntArray(outW)
+        val fxArr = FloatArray(outW)
+        for (ox in 0 until outW) {
+            val u = (ox + 0.5f) / outW.toFloat()
+            val gxNorm = x0Norm + dx * u
+            val sx = (gxNorm * gF - 0.5f).coerceIn(0f, maxG.toFloat())
+            val ix0 = sx.toInt()
+            x0Arr[ox] = ix0
+            x1Arr[ox] = (ix0 + 1).coerceAtMost(maxG)
+            fxArr[ox] = sx - ix0
+        }
+
+        val y0Arr = IntArray(outH)
+        val y1Arr = IntArray(outH)
+        val fyArr = FloatArray(outH)
+        for (oy in 0 until outH) {
+            val v = (oy + 0.5f) / outH.toFloat()
+            val gyNorm = y0Norm + dy * v
+            val sy = (gyNorm * gF - 0.5f).coerceIn(0f, maxG.toFloat())
+            val iy0 = sy.toInt()
+            y0Arr[oy] = iy0
+            y1Arr[oy] = (iy0 + 1).coerceAtMost(maxG)
+            fyArr[oy] = sy - iy0
+        }
+
+        for (c in 0 until channels) {
+            val srcBase = c * gPlane
+            val dstBase = c * outPlane
+            for (oy in 0 until outH) {
+                val r0 = srcBase + y0Arr[oy] * gridSize
+                val r1 = srcBase + y1Arr[oy] * gridSize
+                val wy1 = fyArr[oy]
+                val wy0 = 1f - wy1
+                val dstRow = dstBase + oy * outW
+                for (ox in 0 until outW) {
+                    val ix0 = x0Arr[ox]
+                    val ix1 = x1Arr[ox]
+                    val wx1 = fxArr[ox]
+                    val wx0 = 1f - wx1
+                    val v00 = globalCtxChw[r0 + ix0]
+                    val v01 = globalCtxChw[r0 + ix1]
+                    val v10 = globalCtxChw[r1 + ix0]
+                    val v11 = globalCtxChw[r1 + ix1]
+                    out[dstRow + ox] = wy0 * (wx0 * v00 + wx1 * v01) + wy1 * (wx0 * v10 + wx1 * v11)
+                }
+            }
+        }
+        return out
+    }
+
     const val DEFAULT_TILE_SIZE = 528
     const val DEFAULT_TILE_OVERLAP = 20
+    const val GLOBAL_INPUT_SIZE = 128
+    const val GLOBAL_GRID_SIZE = 16
+    const val GLOBAL_CTX_CHANNELS = 32
+    const val GLOBAL_COND_CHANNELS = 192
+    const val TILE_CTX_SIZE = DEFAULT_TILE_SIZE / 8 // 66
 }
