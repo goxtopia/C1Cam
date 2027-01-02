@@ -263,6 +263,7 @@ internal class LyraRawBinningEngine(private val context: Context) {
             overlap = RawBayerBinningMath.DEFAULT_TILE_OVERLAP
         )
 
+        val tileInBuf = FloatArray(INPUT_CHANNELS * STATIC_TILE_SIZE * STATIC_TILE_SIZE)
         val tileOutBuf = if (engine is ActiveEngine.NativeQnn) {
             FloatArray(3 * STATIC_TILE_SIZE * STATIC_TILE_SIZE)
         } else {
@@ -280,7 +281,8 @@ internal class LyraRawBinningEngine(private val context: Context) {
                     sigmaNormMap,
                     tile,
                     STATIC_TILE_SIZE,
-                    STATIC_TILE_SIZE
+                    STATIC_TILE_SIZE,
+                    dstBuffer = tileInBuf
                 )
                 val paddedOut = runStaticTile(engine, paddedIn, tileOutBuf)
                 verifyFiniteSample(paddedOut)
@@ -301,44 +303,68 @@ internal class LyraRawBinningEngine(private val context: Context) {
                 return TiledInferenceOutput(cropped, 1, engine.backend)
             }
 
-            val pixelCount = packed.width * packed.height
-            val accumChw = FloatArray(3 * pixelCount)
-            val weightMap = FloatArray(pixelCount)
-
+            // 1. Run all static tiles while reusing a single 5.6 MB input buffer (zero per-tile GC churn)
+            val tileRgbList = ArrayList<FloatArray>(tiles.size)
             for ((index, tile) in tiles.withIndex()) {
                 val paddedIn = RawBayerBinningMath.extractPaddedTile5Chw(
                     packed,
                     sigmaNormMap,
                     tile,
                     STATIC_TILE_SIZE,
-                    STATIC_TILE_SIZE
+                    STATIC_TILE_SIZE,
+                    dstBuffer = tileInBuf
                 )
                 val paddedOut = runStaticTile(engine, paddedIn, tileOutBuf)
                 if (index == 0) {
                     verifyFiniteSample(paddedOut)
                 }
-                val croppedOut = RawBayerBinningMath.cropTileRgbChw(
+                val croppedRaw = RawBayerBinningMath.cropTileRgbChw(
                     paddedOut,
                     STATIC_TILE_SIZE,
                     STATIC_TILE_SIZE,
                     tile.width,
                     tile.height
                 )
-                RawBayerBinningMath.anchorTileMeanToFloorInPlace(
-                    tileRgbChw = croppedOut,
-                    fullFloorChw = floorRgb,
-                    frameWidth = packed.width,
-                    frameHeight = packed.height,
-                    tile = tile
-                )
+                // Copy if cropTileRgbChw returned the reusable NPU output buffer directly
+                val ownedTile = if (croppedRaw === tileOutBuf) croppedRaw.copyOf() else croppedRaw
+                tileRgbList.add(ownedTile)
+            }
+
+            // 2. Solve global 4-corner bilinear seam-consistent offsets (< 0.5 ms) before stitching
+            RawBayerBinningMath.alignTilesSeamConsistentBilinearInPlace(
+                tiles = tiles,
+                tileRgbList = tileRgbList,
+                fullFloorChw = floorRgb,
+                frameWidth = packed.width,
+                frameHeight = packed.height
+            )
+
+            // 3. Raised-cosine blend across each tile's exact actual overlap widths
+            val xs = tiles.map { it.x0 }.distinct().sorted().toIntArray()
+            val ys = tiles.map { it.y0 }.distinct().sorted().toIntArray()
+            val pixelCount = packed.width * packed.height
+            val accumChw = FloatArray(3 * pixelCount)
+            val weightMap = FloatArray(pixelCount)
+
+            for (i in tiles.indices) {
+                val tile = tiles[i]
+                val ci = xs.indexOf(tile.x0)
+                val ri = ys.indexOf(tile.y0)
+                val ovL = if (ci > 0) (xs[ci - 1] + STATIC_TILE_SIZE - tile.x0).coerceAtLeast(0) else 0
+                val ovR = if (ci in 0 until xs.size - 1) (tile.x0 + tile.width - xs[ci + 1]).coerceAtLeast(0) else 0
+                val ovT = if (ri > 0) (ys[ri - 1] + STATIC_TILE_SIZE - tile.y0).coerceAtLeast(0) else 0
+                val ovB = if (ri in 0 until ys.size - 1) (tile.y0 + tile.height - ys[ri + 1]).coerceAtLeast(0) else 0
                 RawBayerBinningMath.accumulateWeightedTile(
                     accumChw = accumChw,
                     weightMap = weightMap,
                     frameWidth = packed.width,
                     frameHeight = packed.height,
                     tile = tile,
-                    tileRgbChw = croppedOut,
-                    overlap = RawBayerBinningMath.DEFAULT_TILE_OVERLAP
+                    tileRgbChw = tileRgbList[i],
+                    overlapLeft = ovL,
+                    overlapRight = ovR,
+                    overlapTop = ovT,
+                    overlapBottom = ovB
                 )
             }
             RawBayerBinningMath.normalizeAccumulatedRgbInPlace(accumChw, weightMap, pixelCount)

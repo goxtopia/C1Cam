@@ -415,18 +415,14 @@ object RawBayerBinningMath {
 
     private fun buildAxisTileStarts(length: Int, tileSize: Int, overlap: Int): IntArray {
         if (length <= tileSize) return intArrayOf(0)
-        val step = tileSize - overlap
-        val starts = ArrayList<Int>()
-        var pos = 0
-        while (pos + tileSize < length) {
-            starts.add(pos)
-            pos += step
+        val maxStep = tileSize - overlap
+        val tileCount = ((length - tileSize + maxStep - 1) / maxStep) + 1
+        if (tileCount <= 1) return intArrayOf(0)
+        val span = (length - tileSize).toDouble()
+        val denom = (tileCount - 1).toDouble()
+        return IntArray(tileCount) { i ->
+            (i * span / denom).roundToInt().coerceIn(0, length - tileSize)
         }
-        val last = (length - tileSize).coerceAtLeast(0)
-        if (starts.isEmpty() || starts.last() != last) {
-            starts.add(last)
-        }
-        return starts.toIntArray()
     }
 
     /** Extracts a `[4, tile.height, tile.width]` contiguous CHW tensor slice for ONNX inference. */
@@ -688,13 +684,15 @@ object RawBayerBinningMath {
     /**
      * Extracts a 5-channel `[5, targetHeight, targetWidth]` static tile `[R, G_r, G_b, B, sigma_norm]`
      * for Lyra v3 Hybrid-DiT NPU/CPU inference, edge-replicating if the tile is smaller than static size.
+     * Pass a reusable `dstBuffer` (`5 * targetWidth * targetHeight`) to avoid per-tile GC churn.
      */
     fun extractPaddedTile5Chw(
         frame: PackedRggbFrame,
         sigmaNormMap: FloatArray,
         tile: TileSpec,
         targetWidth: Int = DEFAULT_TILE_SIZE,
-        targetHeight: Int = DEFAULT_TILE_SIZE
+        targetHeight: Int = DEFAULT_TILE_SIZE,
+        dstBuffer: FloatArray? = null
     ): FloatArray {
         val srcW = frame.width
         val srcPlane = srcW * frame.height
@@ -703,7 +701,11 @@ object RawBayerBinningMath {
             "Tile ${tile.width}x${tile.height} exceeds static target ${targetWidth}x$targetHeight"
         }
         val dstPlane = targetWidth * targetHeight
-        val out = FloatArray(5 * dstPlane)
+        val out = if (dstBuffer != null && dstBuffer.size == 5 * dstPlane) {
+            dstBuffer
+        } else {
+            FloatArray(5 * dstPlane)
+        }
         val src = frame.chw
         val exact = (tile.width == targetWidth && tile.height == targetHeight)
         val maxLocalX = tile.width - 1
@@ -781,25 +783,25 @@ object RawBayerBinningMath {
     }
 
     /**
-     * Smooth raised-cosine ramp along interior overlapping edges so tiled outputs blend
-     * without seams while outer image boundaries stay at full weight `1.0`.
+     * Smooth raised-cosine ramp along interior overlapping edges using explicit start/end overlap widths
+     * so evenly distributed tile grids blend across their full actual overlap strip.
      */
     fun computeTileAxisWeights(
         length: Int,
-        hasStartNeighbor: Boolean,
-        hasEndNeighbor: Boolean,
-        overlap: Int
+        overlapStart: Int,
+        overlapEnd: Int
     ): FloatArray {
         val weights = FloatArray(length) { 1f }
-        if (overlap <= 0 || length <= 1) return weights
-        val ramp = min(overlap, length / 2).coerceAtLeast(1)
-        if (hasStartNeighbor) {
+        if (length <= 1) return weights
+        if (overlapStart > 0) {
+            val ramp = min(overlapStart, length / 2).coerceAtLeast(1)
             for (i in 0 until ramp) {
                 val t = (i + 0.5) / ramp.toDouble()
                 weights[i] = (0.5 - 0.5 * cos(PI * t)).toFloat().coerceAtLeast(1e-4f)
             }
         }
-        if (hasEndNeighbor) {
+        if (overlapEnd > 0) {
+            val ramp = min(overlapEnd, length / 2).coerceAtLeast(1)
             for (i in 0 until ramp) {
                 val t = (i + 0.5) / ramp.toDouble()
                 val w = (0.5 - 0.5 * cos(PI * t)).toFloat().coerceAtLeast(1e-4f)
@@ -811,12 +813,25 @@ object RawBayerBinningMath {
     }
 
     /**
-     * Anchors each tile's per-channel linear mean to the physically unbiased 4-in-1 Bayer floor
-     * over non-clipped pixels (`floor < 0.90`), clamping individual residuals to `[-0.12, +0.12]`
-     * so isolated hot pixels or bright specular highlights never skew the mean.
-     *
-     * Eliminates ultra-high-ISO dark-tile Bayesian positivity / global-attention color drift and
-     * guarantees zero tile-boundary color seams before raised-cosine overlap stitching.
+     * Smooth raised-cosine ramp along interior overlapping edges so tiled outputs blend
+     * without seams while outer image boundaries stay at full weight `1.0`.
+     */
+    fun computeTileAxisWeights(
+        length: Int,
+        hasStartNeighbor: Boolean,
+        hasEndNeighbor: Boolean,
+        overlap: Int
+    ): FloatArray = computeTileAxisWeights(
+        length = length,
+        overlapStart = if (hasStartNeighbor) overlap else 0,
+        overlapEnd = if (hasEndNeighbor) overlap else 0
+    )
+
+    /**
+     * Anchors a single tile's per-channel linear mean to the physically unbiased 4-in-1 Bayer floor
+     * using an **unbiased denoised mask** (`pred < 0.70`, fallback `< 0.85`). Conditioning on the
+     * denoised prediction rather than the noisy floor avoids one-sided truncation bias near clipped
+     * highlights (such as backlit sun slits).
      */
     fun anchorTileMeanToFloorInPlace(
         tileRgbChw: FloatArray,
@@ -835,33 +850,363 @@ object RawBayerBinningMath {
         for (c in 0 until 3) {
             val tileOff = c * tilePlane
             val frameOff = c * framePlane
+            val meanFloorMinusPred = computeUnbiasedFloorMinusPredMean(
+                tilePred = tileRgbChw,
+                tileOff = tileOff,
+                tw = tw,
+                th = th,
+                fullFloor = fullFloorChw,
+                frameOff = frameOff,
+                frameWidth = frameWidth,
+                tileX0 = tile.x0,
+                tileY0 = tile.y0
+            )
+            if (meanFloorMinusPred != null && abs(meanFloorMinusPred) > 1e-7f) {
+                val end = tileOff + tilePlane
+                for (i in tileOff until end) {
+                    tileRgbChw[i] += meanFloorMinusPred
+                }
+            }
+        }
+    }
+
+    private fun computeUnbiasedFloorMinusPredMean(
+        tilePred: FloatArray,
+        tileOff: Int,
+        tw: Int,
+        th: Int,
+        fullFloor: FloatArray,
+        frameOff: Int,
+        frameWidth: Int,
+        tileX0: Int,
+        tileY0: Int
+    ): Float? {
+        for (thresh in floatArrayOf(0.70f, 0.85f)) {
             var sum = 0.0
             var count = 0
             for (y in 0 until th) {
-                val fRow = frameOff + (tile.y0 + y) * frameWidth + tile.x0
+                val fRow = frameOff + (tileY0 + y) * frameWidth + tileX0
                 val tRow = tileOff + y * tw
                 for (x in 0 until tw) {
-                    val f = fullFloorChw[fRow + x]
-                    if (f < 0.90f) {
-                        val diff = (tileRgbChw[tRow + x] - f).coerceIn(-0.12f, 0.12f)
+                    val p = tilePred[tRow + x]
+                    if (p < thresh) {
+                        val diff = (fullFloor[fRow + x] - p).coerceIn(-0.12f, 0.12f)
                         sum += diff.toDouble()
                         count++
                     }
                 }
             }
             if (count >= 64) {
-                val drift = (sum / count).toFloat()
-                if (drift.isFinite() && abs(drift) > 1e-7f) {
-                    val end = tileOff + tilePlane
-                    for (i in tileOff until end) {
-                        tileRgbChw[i] -= drift
+                val mean = (sum / count).toFloat()
+                return if (mean.isFinite()) mean else null
+            }
+        }
+        return null
+    }
+
+    /**
+     * Global seam-consistent 4-corner bilinear offset alignment across an overlapping tile grid.
+     *
+     * Solves a tiny `4*T × 4*T` (`48×48` for 12 tiles, `< 0.3 ms`) least-squares system per RGB
+     * channel that simultaneously:
+     * 1. Matches adjacent tiles smoothly across 3 segments of every horizontal and vertical overlap
+     *    strip (`seamWeight`), eliminating visible warm/cool tile steps even on extreme backlit gray
+     *    gradients where one tile contains a dark curtain or blazing sun slit.
+     * 2. Anchors each tile's unbiased non-clipped mean (`pred < 0.70`) to the physical 4-in-1 floor
+     *    (`floorWeight`), preventing ultra-high-ISO dark-tile blue drift.
+     * 3. Keeps each tile's internal offset plane smoothly varying (`smoothWeight`) with zero noise
+     *    leakage or patchiness.
+     */
+    fun alignTilesSeamConsistentBilinearInPlace(
+        tiles: List<TileSpec>,
+        tileRgbList: List<FloatArray>,
+        fullFloorChw: FloatArray,
+        frameWidth: Int,
+        frameHeight: Int,
+        seamWeight: Double = 50.0,
+        floorWeight: Double = 1.0,
+        smoothWeight: Double = 8.0
+    ) {
+        require(tiles.size == tileRgbList.size) { "tiles/tileRgbList size mismatch" }
+        if (tiles.isEmpty()) return
+        if (tiles.size == 1) {
+            anchorTileMeanToFloorInPlace(tileRgbList[0], fullFloorChw, frameWidth, frameHeight, tiles[0])
+            return
+        }
+
+        val xs = tiles.map { it.x0 }.distinct().sorted().toIntArray()
+        val ys = tiles.map { it.y0 }.distinct().sorted().toIntArray()
+        val rows = ys.size
+        val cols = xs.size
+        if (rows * cols != tiles.size) {
+            for (i in tiles.indices) {
+                anchorTileMeanToFloorInPlace(tileRgbList[i], fullFloorChw, frameWidth, frameHeight, tiles[i])
+            }
+            return
+        }
+
+        val gridIdx = IntArray(rows * cols) { -1 }
+        for (i in tiles.indices) {
+            val t = tiles[i]
+            val ri = ys.indexOf(t.y0)
+            val ci = xs.indexOf(t.x0)
+            if (ri < 0 || ci < 0) return
+            gridIdx[ri * cols + ci] = i
+        }
+        if (gridIdx.any { it < 0 }) return
+
+        val nVars = rows * cols * 4
+        val framePlane = frameWidth * frameHeight
+        val aMat = DoubleArray(nVars * nVars)
+        val bVec = DoubleArray(nVars)
+        val idxTmp = IntArray(4)
+        val coefTmp = DoubleArray(4)
+
+        fun addEquation(count: Int, rhs: Double, weight: Double) {
+            for (p in 0 until count) {
+                val i1 = idxTmp[p]
+                val c1 = coefTmp[p]
+                bVec[i1] += weight * c1 * rhs
+                val rowOff = i1 * nVars
+                for (q in 0 until count) {
+                    aMat[rowOff + idxTmp[q]] += weight * c1 * coefTmp[q]
+                }
+            }
+        }
+
+        for (ch in 0 until 3) {
+            aMat.fill(0.0)
+            bVec.fill(0.0)
+            val frameOff = ch * framePlane
+
+            // 1. Per-tile unbiased floor mean anchor + intra-tile smoothness
+            for (ri in 0 until rows) {
+                for (ci in 0 until cols) {
+                    val tIdx = gridIdx[ri * cols + ci]
+                    val tile = tiles[tIdx]
+                    val tilePlane = tile.width * tile.height
+                    val base = (ri * cols + ci) * 4
+                    val meanDiff = computeUnbiasedFloorMinusPredMean(
+                        tilePred = tileRgbList[tIdx],
+                        tileOff = ch * tilePlane,
+                        tw = tile.width,
+                        th = tile.height,
+                        fullFloor = fullFloorChw,
+                        frameOff = frameOff,
+                        frameWidth = frameWidth,
+                        tileX0 = tile.x0,
+                        tileY0 = tile.y0
+                    )
+                    if (meanDiff != null) {
+                        idxTmp[0] = base; idxTmp[1] = base + 1; idxTmp[2] = base + 2; idxTmp[3] = base + 3
+                        coefTmp[0] = 0.25; coefTmp[1] = 0.25; coefTmp[2] = 0.25; coefTmp[3] = 0.25
+                        addEquation(4, meanDiff.toDouble(), floorWeight)
+                    }
+                    // Smoothness edges: (0,1), (2,3), (0,2), (1,3)
+                    val pairs = intArrayOf(0, 1, 2, 3, 0, 2, 1, 3)
+                    var k = 0
+                    while (k < 8) {
+                        idxTmp[0] = base + pairs[k]
+                        idxTmp[1] = base + pairs[k + 1]
+                        coefTmp[0] = 1.0
+                        coefTmp[1] = -1.0
+                        addEquation(2, 0.0, smoothWeight)
+                        k += 2
+                    }
+                }
+            }
+
+            // 2. Horizontal neighbor overlaps (vertical seams, 3 vertical segments each)
+            for (ri in 0 until rows) {
+                for (ci in 0 until cols - 1) {
+                    val idxL = gridIdx[ri * cols + ci]
+                    val idxR = gridIdx[ri * cols + ci + 1]
+                    val tL = tiles[idxL]
+                    val tR = tiles[idxR]
+                    val ov = (tL.x0 + tL.width) - tR.x0
+                    val th = min(tL.height, tR.height)
+                    if (ov <= 0 || th <= 0) continue
+
+                    val pL = tileRgbList[idxL]
+                    val pR = tileRgbList[idxR]
+                    val offL = ch * (tL.width * tL.height)
+                    val offR = ch * (tR.width * tR.height)
+                    val xStartL = tL.width - ov
+                    val bL = (ri * cols + ci) * 4
+                    val bR = (ri * cols + ci + 1) * 4
+                    val segH = max(1, th / 3)
+
+                    for (s in 0 until 3) {
+                        val ya = s * segH
+                        val yb = if (s == 2) th else min(th, (s + 1) * segH)
+                        if (yb <= ya) continue
+                        var sum = 0.0
+                        var cnt = 0
+                        for (y in ya until yb) {
+                            val rowL = offL + y * tL.width + xStartL
+                            val rowR = offR + y * tR.width
+                            for (x in 0 until ov) {
+                                val vL = pL[rowL + x]
+                                val vR = pR[rowR + x]
+                                if (vL < 0.85f && vR < 0.85f) {
+                                    sum += (vR - vL).coerceIn(-0.10f, 0.10f).toDouble()
+                                    cnt++
+                                }
+                            }
+                        }
+                        if (cnt >= 32) {
+                            val vc = (ya + yb) / (2.0 * th)
+                            idxTmp[0] = bL + 1; coefTmp[0] = 1.0 - vc
+                            idxTmp[1] = bL + 3; coefTmp[1] = vc
+                            idxTmp[2] = bR + 0; coefTmp[2] = -(1.0 - vc)
+                            idxTmp[3] = bR + 2; coefTmp[3] = -vc
+                            addEquation(4, sum / cnt, seamWeight)
+                        }
+                    }
+                }
+            }
+
+            // 3. Vertical neighbor overlaps (horizontal seams, 3 horizontal segments each)
+            for (ri in 0 until rows - 1) {
+                for (ci in 0 until cols) {
+                    val idxT = gridIdx[ri * cols + ci]
+                    val idxB = gridIdx[(ri + 1) * cols + ci]
+                    val tT = tiles[idxT]
+                    val tB = tiles[idxB]
+                    val ov = (tT.y0 + tT.height) - tB.y0
+                    val tw = min(tT.width, tB.width)
+                    if (ov <= 0 || tw <= 0) continue
+
+                    val pT = tileRgbList[idxT]
+                    val pB = tileRgbList[idxB]
+                    val offT = ch * (tT.width * tT.height)
+                    val offB = ch * (tB.width * tB.height)
+                    val yStartT = tT.height - ov
+                    val bT = (ri * cols + ci) * 4
+                    val bB = ((ri + 1) * cols + ci) * 4
+                    val segW = max(1, tw / 3)
+
+                    for (s in 0 until 3) {
+                        val xa = s * segW
+                        val xb = if (s == 2) tw else min(tw, (s + 1) * segW)
+                        if (xb <= xa) continue
+                        var sum = 0.0
+                        var cnt = 0
+                        for (y in 0 until ov) {
+                            val rowT = offT + (yStartT + y) * tT.width
+                            val rowB = offB + y * tB.width
+                            for (x in xa until xb) {
+                                val vT = pT[rowT + x]
+                                val vB = pB[rowB + x]
+                                if (vT < 0.85f && vB < 0.85f) {
+                                    sum += (vB - vT).coerceIn(-0.10f, 0.10f).toDouble()
+                                    cnt++
+                                }
+                            }
+                        }
+                        if (cnt >= 32) {
+                            val uc = (xa + xb) / (2.0 * tw)
+                            idxTmp[0] = bT + 2; coefTmp[0] = 1.0 - uc
+                            idxTmp[1] = bT + 3; coefTmp[1] = uc
+                            idxTmp[2] = bB + 0; coefTmp[2] = -(1.0 - uc)
+                            idxTmp[3] = bB + 1; coefTmp[3] = -uc
+                            addEquation(4, sum / cnt, seamWeight)
+                        }
+                    }
+                }
+            }
+
+            // Tiny ridge for guaranteed numerical stability
+            for (i in 0 until nVars) {
+                aMat[i * nVars + i] += 1e-8
+            }
+            val sol = solveLinearSystem(aMat, bVec, nVars) ?: continue
+            if (sol.any { !it.isFinite() || abs(it) > 0.15 }) continue
+
+            // Apply smooth bilinear offset plane to every tile for this channel
+            for (ri in 0 until rows) {
+                for (ci in 0 until cols) {
+                    val tIdx = gridIdx[ri * cols + ci]
+                    val tile = tiles[tIdx]
+                    val tw = tile.width
+                    val th = tile.height
+                    val base = (ri * cols + ci) * 4
+                    val o00 = sol[base].toFloat()
+                    val o10 = sol[base + 1].toFloat()
+                    val o01 = sol[base + 2].toFloat()
+                    val o11 = sol[base + 3].toFloat()
+                    val buf = tileRgbList[tIdx]
+                    val chOff = ch * (tw * th)
+                    val invW = if (tw > 1) 1f / (tw - 1).toFloat() else 0f
+                    val invH = if (th > 1) 1f / (th - 1).toFloat() else 0f
+                    for (y in 0 until th) {
+                        val v = y * invH
+                        val leftVal = o00 + (o01 - o00) * v
+                        val rightVal = o10 + (o11 - o10) * v
+                        val slopeX = (rightVal - leftVal) * invW
+                        val rowOff = chOff + y * tw
+                        for (x in 0 until tw) {
+                            buf[rowOff + x] += leftVal + slopeX * x
+                        }
                     }
                 }
             }
         }
     }
 
-    /** Accumulates a `[3, tile.height, tile.width]` RGB tile into the full-frame buffer. */
+    private fun solveLinearSystem(a: DoubleArray, b: DoubleArray, n: Int): DoubleArray? {
+        val m = a.copyOf()
+        val rhs = b.copyOf()
+        for (col in 0 until n) {
+            var pivotRow = col
+            var maxAbs = abs(m[col * n + col])
+            for (row in col + 1 until n) {
+                val v = abs(m[row * n + col])
+                if (v > maxAbs) {
+                    maxAbs = v
+                    pivotRow = row
+                }
+            }
+            if (!maxAbs.isFinite() || maxAbs < 1e-12) return null
+            if (pivotRow != col) {
+                val r1 = col * n
+                val r2 = pivotRow * n
+                for (k in col until n) {
+                    val tmp = m[r1 + k]
+                    m[r1 + k] = m[r2 + k]
+                    m[r2 + k] = tmp
+                }
+                val tmpR = rhs[col]
+                rhs[col] = rhs[pivotRow]
+                rhs[pivotRow] = tmpR
+            }
+            val diag = m[col * n + col]
+            val invDiag = 1.0 / diag
+            val pivOff = col * n
+            for (row in col + 1 until n) {
+                val rowOff = row * n
+                val factor = m[rowOff + col] * invDiag
+                if (factor == 0.0) continue
+                m[rowOff + col] = 0.0
+                for (k in col + 1 until n) {
+                    m[rowOff + k] -= factor * m[pivOff + k]
+                }
+                rhs[row] -= factor * rhs[col]
+            }
+        }
+        val x = DoubleArray(n)
+        for (row in n - 1 downTo 0) {
+            val rowOff = row * n
+            var sum = rhs[row]
+            for (k in row + 1 until n) {
+                sum -= m[rowOff + k] * x[k]
+            }
+            x[row] = sum / m[rowOff + row]
+        }
+        return x
+    }
+
+    /** Accumulates a `[3, tile.height, tile.width]` RGB tile with explicit per-side overlap widths. */
     fun accumulateWeightedTile(
         accumChw: FloatArray,
         weightMap: FloatArray,
@@ -869,20 +1214,13 @@ object RawBayerBinningMath {
         frameHeight: Int,
         tile: TileSpec,
         tileRgbChw: FloatArray,
-        overlap: Int
+        overlapLeft: Int,
+        overlapRight: Int,
+        overlapTop: Int,
+        overlapBottom: Int
     ) {
-        val wx = computeTileAxisWeights(
-            length = tile.width,
-            hasStartNeighbor = tile.x0 > 0,
-            hasEndNeighbor = tile.x0 + tile.width < frameWidth,
-            overlap = overlap
-        )
-        val wy = computeTileAxisWeights(
-            length = tile.height,
-            hasStartNeighbor = tile.y0 > 0,
-            hasEndNeighbor = tile.y0 + tile.height < frameHeight,
-            overlap = overlap
-        )
+        val wx = computeTileAxisWeights(tile.width, overlapLeft, overlapRight)
+        val wy = computeTileAxisWeights(tile.height, overlapTop, overlapBottom)
         val framePlane = frameWidth * frameHeight
         val tilePlane = tile.width * tile.height
 
@@ -900,6 +1238,30 @@ object RawBayerBinningMath {
                 accumChw[2 * framePlane + dstIdx] += w * tileRgbChw[2 * tilePlane + srcIdx]
             }
         }
+    }
+
+    /** Accumulates a `[3, tile.height, tile.width]` RGB tile into the full-frame buffer. */
+    fun accumulateWeightedTile(
+        accumChw: FloatArray,
+        weightMap: FloatArray,
+        frameWidth: Int,
+        frameHeight: Int,
+        tile: TileSpec,
+        tileRgbChw: FloatArray,
+        overlap: Int
+    ) {
+        accumulateWeightedTile(
+            accumChw = accumChw,
+            weightMap = weightMap,
+            frameWidth = frameWidth,
+            frameHeight = frameHeight,
+            tile = tile,
+            tileRgbChw = tileRgbChw,
+            overlapLeft = if (tile.x0 > 0) overlap else 0,
+            overlapRight = if (tile.x0 + tile.width < frameWidth) overlap else 0,
+            overlapTop = if (tile.y0 > 0) overlap else 0,
+            overlapBottom = if (tile.y0 + tile.height < frameHeight) overlap else 0
+        )
     }
 
     /** Divides accumulated weighted RGB channels by their per-pixel weight sum in-place. */

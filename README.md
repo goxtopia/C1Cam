@@ -54,7 +54,7 @@ WDR 采用基底层与细节层分解的局部色调映射，并升级为**曝�
 内置轻量级线性 RAW 降噪模型 **Lyra v3 Hybrid-DiT**（3.07M 参数，4 尺度局部卷积 + Global MDTA 通道注意力 + 6×6 Window/Shifted-Window 空间 DiT + `AdaLN-Zero` 噪声调制，`528×528` 静态 12 块分块），引入真实物理 **5 通道输入 `[R, G_r, G_b, B, sigma_norm]`** 并原生直连 **Qualcomm QAIRT 2.53 无损原生 `FP16` Hexagon HTP NPU**：
 
 - **无损 FP16 NPU 直驱（`~1.31s` 跑完 12MP 全图 / `87.57 dB` 数学无损）**：通过自研 16 KB 页对齐 C++ JNI 引擎（`liblyra_qnn.so`）直接加载 `v75`（骁龙 8 Gen 3，Z Fold 6 / Xperia 1 VI）、`v73`（骁龙 8 Gen 2，Xperia 1 V）、`v79`（骁龙 8 Elite）离线 `O=3` 原生 `FP16` 上下文 `.bin`（骁龙 8 Gen 3 实测单块 `109.2 ms`、与 FP32 线性 PSNR 高达 `87.57 dB`、`0` 暗部偏色、`0` NaN 溢出），拍摄瞬间自动拉起 HTP Burst 频点、拍完立即回落省电；非高通机型自动回退至 ONNX Runtime XNNPACK / CPU。
-- **真实物理噪声自校准 + DiT 大局观 + 零漂移分块锚定（v1.7.1）**：实时读取每帧 Camera2 `SENSOR_NOISE_PROFILE`，并与实测 Bayer 像素级噪声 `|G_r - G_b| / √2` 做中位数自校准与逐像素上限保护（自动修正三星 Fold 6 等 50MP→12MP 四合一机型虚报 ~2.6× 方差的问题与 `O=0` 暗部读出噪声底），同时在每块拼接前执行去坏点/去过曝的通道零漂移锚定，根治超高 ISO 暗部偏蓝与分块色差；在 SIDD-CC 928 块基准取得 `+13.06 dB` sRGB / `51.52 dB` 线性。
+- **真实物理噪声自校准 + 无偏 4 角双线性接缝平差（v1.7.2）**：实时读取每帧 Camera2 `SENSOR_NOISE_PROFILE`，并与实测 Bayer 像素级噪声 `|G_r - G_b| / √2` 做中位数自校准与逐像素上限保护（自动修正三星 Fold 6 等 50MP→12MP 四合一机型虚报 ~2.6× 方差与 `O=0` 暗部读出噪声底）；分块均匀分配最大重叠带（零额外分块），拼接前以无偏降噪掩码（`pred < 0.70`）联合求解全图 4 角双线性接缝最小二乘平差，同时根治超高 ISO 暗部飘蓝与极端逆光大面积灰墙接缝；复用分块输入缓冲并开启 HTP `RPC_POLLING_TIME` / `HMX_TIMEOUT` 保活进一步提速。在 SIDD-CC 928 块基准取得 `+13.06 dB` sRGB / `51.52 dB` 线性。
 - **双滑块质感控制（整体强度 + 独立 Y 通道细节保留）**：
   - `Lyra RAW 4-in-1 binning`：支持 **100%（Clean）/ 80%（Natural）/ 60%（Subtle）/ 0%（纯四合一物理地板，关闭 AI）**。
   - `Luma detail retention`（新）：仅将白平衡中性亮度通道（Rec.709 `Y`）的高频微纹理/单色颗粒从物理地板按 **0%（Clean，默认）/ 15%（Subtle）/ 30%（Natural）/ 50%（Film grain）** 叠回降噪结果，**色度完全保持 100% 纯净零彩噪回渗**，并在极黑暗部平滑衰减。

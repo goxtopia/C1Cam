@@ -186,10 +186,24 @@ struct QnnSession {
         rpcCfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
         rpcCfg.rpcControlLatencyConfig = enable ? 100 : 1000;
 
-        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvsCfg, &rpcCfg, nullptr};
-        Qnn_ErrorHandle_t err = perfInfra.setPowerConfig(powerConfigId, cfgs);
+        QnnHtpPerfInfrastructure_PowerConfig_t pollCfg = {};
+        pollCfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+        pollCfg.rpcPollingTimeConfig = enable ? QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_MAX_RPC_POLLING_TIME : 0;
+
+        QnnHtpPerfInfrastructure_PowerConfig_t hmxCfg = {};
+        hmxCfg.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_TIMEOUT_INTERVAL_US;
+        hmxCfg.hmxTimeoutIntervalUsConfig = enable ? 500000 : 10000;
+
+        const QnnHtpPerfInfrastructure_PowerConfig_t* fullCfgs[] = {
+            &dcvsCfg, &rpcCfg, &pollCfg, &hmxCfg, nullptr
+        };
+        Qnn_ErrorHandle_t err = perfInfra.setPowerConfig(powerConfigId, fullCfgs);
         if (err != QNN_SUCCESS) {
-            LOGW("setPowerConfig(burst=%d) returned %lu", enable ? 1 : 0, (unsigned long)err);
+            const QnnHtpPerfInfrastructure_PowerConfig_t* baseCfgs[] = {&dcvsCfg, &rpcCfg, nullptr};
+            err = perfInfra.setPowerConfig(powerConfigId, baseCfgs);
+            if (err != QNN_SUCCESS) {
+                LOGW("setPowerConfig(burst=%d) returned %lu", enable ? 1 : 0, (unsigned long)err);
+            }
         }
     }
 

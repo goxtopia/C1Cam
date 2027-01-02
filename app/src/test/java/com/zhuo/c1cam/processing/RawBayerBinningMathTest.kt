@@ -520,4 +520,88 @@ class RawBayerBinningMathTest {
         assertEquals(floor[n + floorCheckIdx], tilePred[tp + checkIdx], 1e-5f)
         assertEquals(floor[2 * n + floorCheckIdx], tilePred[2 * tp + checkIdx], 1e-5f)
     }
+
+    @Test
+    fun seamConsistentBilinearAlignmentEliminatesBacklitStepWithoutClipBias() {
+        // 2x2 overlapping grid (1000x1000, tile=528 -> even overlap 56px) simulating backlit ceiling + clipped slit
+        val w = 1000
+        val h = 1000
+        val plane = w * h
+        val floor = FloatArray(3 * plane)
+        val gt = FloatArray(3 * plane)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                // Right-bottom tile contains a clipped white sun slit at x in 700..750
+                val isSlit = x in 700..750 && y >= 450
+                val r = if (isSlit) 0.98f else 0.03f
+                val g = if (isSlit) 0.98f else 0.025f
+                val b = if (isSlit) 0.98f else 0.012f
+                gt[i] = r; gt[plane + i] = g; gt[2 * plane + i] = b
+                // Simulated one-sided white-clip negative noise on the slit (pred=0.98, floor occasionally dips to 0.84)
+                val clipDip = if (isSlit && ((x + y) % 2 == 0)) -0.14f else 0f
+                floor[i] = (r + clipDip).coerceAtMost(1f)
+                floor[plane + i] = (g + clipDip).coerceAtMost(1f)
+                floor[2 * plane + i] = (b + clipDip).coerceAtMost(1f)
+            }
+        }
+
+        val tiles = RawBayerBinningMath.buildTilePlan(w, h, tileSize = 528, overlap = 20)
+        assertEquals(4, tiles.size)
+        // Verify even overlap distribution: starts = [0, 472] -> 56px overlap
+        assertEquals(472, tiles[1].x0)
+
+        // Inject opposing warm/cool tile drifts across the 4 tiles (top-left warm, top-right cool-blue!)
+        val drifts = arrayOf(
+            floatArrayOf(+0.0020f, +0.0005f, -0.0010f), // r0c0 warm
+            floatArrayOf(-0.0015f, +0.0010f, +0.0040f), // r0c1 cool blue!
+            floatArrayOf(+0.0005f, -0.0005f, +0.0020f), // r1c0
+            floatArrayOf(-0.0010f, +0.0015f, +0.0050f)  // r1c1 cool blue + sun slit!
+        )
+        val tileRgbList = tiles.mapIndexed { idx, t ->
+            val tp = t.width * t.height
+            val buf = FloatArray(3 * tp)
+            val d = drifts[idx]
+            for (c in 0 until 3) {
+                for (y in 0 until t.height) {
+                    for (x in 0 until t.width) {
+                        val fi = c * plane + (t.y0 + y) * w + (t.x0 + x)
+                        buf[c * tp + y * t.width + x] = gt[fi] + d[c]
+                    }
+                }
+            }
+            buf
+        }
+
+        RawBayerBinningMath.alignTilesSeamConsistentBilinearInPlace(
+            tiles = tiles,
+            tileRgbList = tileRgbList,
+            fullFloorChw = floor,
+            frameWidth = w,
+            frameHeight = h
+        )
+
+        // Check r0c0 vs r0c1 overlap seam (56px wide) on all 3 channels: was 0.0050 in B, now < 0.0002!
+        val ov = tiles[0].width - tiles[1].x0
+        val tp = tiles[0].width * tiles[0].height
+        for (c in 0 until 3) {
+            var diffSum = 0.0
+            var cnt = 0
+            for (y in 0 until tiles[0].height) {
+                for (x in 0 until ov) {
+                    val vL = tileRgbList[0][c * tp + y * tiles[0].width + (tiles[0].width - ov + x)]
+                    val vR = tileRgbList[1][c * tp + y * tiles[1].width + x]
+                    diffSum += abs(vL - vR).toDouble()
+                    cnt++
+                }
+            }
+            val meanSeamDiff = diffSum / cnt
+            assertTrue("Channel $c seam diff should be < 0.0002, got $meanSeamDiff", meanSeamDiff < 0.0002)
+        }
+
+        // Verify r1c1 (containing the clipped slit!) was NOT biased downward by clipped slit noise
+        val checkSlitNeighbor = 100 * tiles[3].width + 100 // dark non-slit corner of r1c1
+        val gtIdx = (tiles[3].y0 + 100) * w + (tiles[3].x0 + 100)
+        assertEquals(gt[2 * plane + gtIdx], tileRgbList[3][2 * tp + checkSlitNeighbor], 0.0005f)
+    }
 }
